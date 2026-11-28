@@ -268,6 +268,9 @@ struct Builder {
 
     /** For compressing operations. It is lazy initialized. */
     mem_heap_t *m_compress_heap;
+
+    /** For converting columns to the REDUNDANT row format. */
+    Scoped_heap m_conv_heap{};
   };
 
   using Allocator = ut::allocator<Thread_ctx *>;
@@ -452,9 +455,6 @@ struct Builder {
 
   /** Scoped virtual column heap. */
   Scoped_heap m_v_heap{};
-
-  /** Scoped conversion heap. */
-  Scoped_heap m_conv_heap{};
 
   /** The index to be built, FTS or non-FTS. */
   dict_index_t *m_sort_index{};

@@ -649,12 +649,6 @@ Builder::Builder(ddl::Context &ctx, Loader &loader, size_t i) noexcept
   m_tmpdir = thd_innodb_tmpdir(m_ctx.thd());
 
   m_sort_index = is_fts_index() ? m_ctx.m_fts.m_ptr->sort_index() : m_index;
-
-  DBUG_EXECUTE_IF("ddl_convert_charset_without_heap_fail", { return; });
-  if (!dict_table_is_comp(m_ctx.m_new_table)) {
-    /* Converting to redundant format requires heap allocation */
-    m_conv_heap.create(sizeof(mrec_buf_t), UT_LOCATION_HERE);
-  }
 }
 
 Builder::~Builder() noexcept {
@@ -731,6 +725,13 @@ dberr_t Builder::init(Cursor &cursor, size_t n_threads) noexcept {
 
     thread_ctx->m_io_buffer = {thread_ctx->m_aligned_buffer.get(),
                                buffer_size.second};
+
+    if (!dict_table_is_comp(m_ctx.m_new_table) &&
+        !DBUG_EVALUATE_IF("ddl_convert_charset_without_heap_fail", true,
+                          false)) {
+      /* Converting to redundant format requires heap allocation */
+      thread_ctx->m_conv_heap.create(sizeof(mrec_buf_t), UT_LOCATION_HERE);
+    }
 
     if (log_tmp_is_encrypted()) {
       thread_ctx->m_aligned_buffer_crypt =
@@ -957,6 +958,7 @@ dberr_t Builder::copy_columns(Copy_ctx &ctx, size_t &mv_rows_added,
   ut_a(!is_fts_index());
   auto &fts = m_ctx.m_fts;
   auto key_buffer = m_thread_ctxs[ctx.m_thread_id]->m_key_buffer;
+  auto &conv_heap = m_thread_ctxs[ctx.m_thread_id]->m_conv_heap;
 
   dfield_t *fields;
   const dict_field_t *ifield = m_index->get_field(0);
@@ -989,11 +991,11 @@ dberr_t Builder::copy_columns(Copy_ctx &ctx, size_t &mv_rows_added,
 
       if (field->len != UNIV_SQL_NULL && col->mtype == DATA_MYSQL &&
           col->len != field->len) {
-        if (m_conv_heap.get() != nullptr) {
+        if (conv_heap.get() != nullptr) {
           convert(m_ctx.m_old_table->first_index(), src_field, field, col->len,
                   page_size,
                   IF_DEBUG(dict_table_is_sdi(m_ctx.m_old_table->id), )
-                      m_conv_heap.get());
+                      conv_heap.get());
         } else if (!dict_table_is_comp(m_index->table)) {
           /* Heap is created when new table is not compact. */
           ib::info(ER_IB_DDL_CONVERT_HEAP_NOT_FOUND);
@@ -1095,6 +1097,7 @@ dberr_t Builder::copy_columns(Copy_ctx &ctx, size_t &mv_rows_added,
 
 dberr_t Builder::copy_row(Copy_ctx &ctx, size_t &mv_rows_added) noexcept {
   auto key_buffer = m_thread_ctxs[ctx.m_thread_id]->m_key_buffer;
+  auto &conv_heap = m_thread_ctxs[ctx.m_thread_id]->m_conv_heap;
   const auto is_multi_value_index = m_index->is_multi_value();
 
   ut_a(ctx.m_n_rows_added == 0);
@@ -1165,7 +1168,7 @@ dberr_t Builder::copy_row(Copy_ctx &ctx, size_t &mv_rows_added) noexcept {
     format. There is an assert ut_ad(size < UNIV_PAGE_SIZE) in
     rec_offs_data_size(). It may hit the assert before attempting to
     insert the row. */
-    if (unlikely(m_conv_heap.get() != nullptr &&
+    if (unlikely(conv_heap.get() != nullptr &&
                  ctx.m_data_size > UNIV_PAGE_SIZE)) {
       ctx.m_n_rows_added = 0;
       return DB_TOO_BIG_RECORD;
@@ -1185,8 +1188,8 @@ dberr_t Builder::copy_row(Copy_ctx &ctx, size_t &mv_rows_added) noexcept {
     ctx.m_n_fields = 0;
     ++ctx.m_n_rows_added;
 
-    if (m_conv_heap.get() != nullptr) {
-      mem_heap_empty(m_conv_heap.get());
+    if (conv_heap.get() != nullptr) {
+      mem_heap_empty(conv_heap.get());
     }
 
     if (ctx.m_n_rows_added < ctx.m_n_mv_rows_to_add) {
