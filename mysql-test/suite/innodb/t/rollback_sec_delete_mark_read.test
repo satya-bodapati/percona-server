@@ -1,0 +1,52 @@
+#
+# A consistent read of a secondary index decides by the delete mark of a
+# record when PAGE_MAX_TRX_ID of the page is older than its read view. An
+# update that changes b to a value equal in the collation of kb fails after it
+# changed the clustered index record, before it modified kb. Its rollback
+# delete-marks the existing entry of kb, and only later removes the delete
+# mark. A read in between still finds the row.
+#
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+CREATE TABLE t1 (
+  id INT NOT NULL PRIMARY KEY,
+  b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  c LONGBLOB,
+  KEY kb (b)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
+
+INSERT INTO t1
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+  SELECT n, CONCAT('k', LPAD(n, 5, '0')), 'x' FROM seq;
+
+--connect (con1, localhost, root,,)
+--echo # A read view older than the update.
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+
+--connection default
+SET SESSION debug = '+d,row_upd_clust_rec_extern_fail';
+SET DEBUG_SYNC = 'row_undo_mod_upd_exist_sec_marked SIGNAL marked WAIT_FOR read';
+--echo # The update fails after the clustered index record was changed.
+--send UPDATE t1 SET b = UPPER(b), c = REPEAT('y', 200000) WHERE id = 50
+
+--connection con1
+SET DEBUG_SYNC = 'now WAIT_FOR marked';
+--echo # The rollback delete-marked the entry of kb.
+SELECT id, b FROM t1 FORCE INDEX (kb) WHERE b = 'k00050';
+SET DEBUG_SYNC = 'now SIGNAL read';
+COMMIT;
+--disconnect con1
+
+--connection default
+--error ER_RECORD_FILE_FULL
+--reap
+SET SESSION debug = '-d,row_upd_clust_rec_extern_fail';
+SET DEBUG_SYNC = 'RESET';
+
+SELECT id, b, LENGTH(c) FROM t1 FORCE INDEX (kb) WHERE b = 'k00050';
+CHECK TABLE t1;
+
+DROP TABLE t1;
+--source include/wait_until_count_sessions.inc
