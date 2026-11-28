@@ -638,6 +638,16 @@ Builder::Thread_ctx::~Thread_ctx() noexcept {
   if (m_compress_heap != nullptr) {
     mem_heap_free(m_compress_heap);
   }
+
+  /* Parallel_cursor::scan() calls subtree_finish() for every range that
+  subtree_start() started, also on an error. */
+  ut_ad(m_subtree == nullptr);
+
+  if (m_subtree != nullptr) {
+    m_subtree->latch();
+    static_cast<void>(m_subtree->finish(DB_ERROR));
+    ut::delete_(m_subtree);
+  }
 }
 
 Builder::Builder(ddl::Context &ctx, Loader &loader, size_t i) noexcept
@@ -814,25 +824,217 @@ dberr_t Builder::init(Cursor &cursor, size_t n_threads) noexcept {
     }
   }
 
-  if (is_skip_file_sort()) {
-    ut_a(m_btr_load == nullptr);
-    const auto trx_id = m_ctx.m_trx->id;
-    auto observer = m_ctx.flush_observer();
-
-    m_btr_load = ut::new_withkey<Btree_load>(
-        ut::make_psi_memory_key(mem_key_ddl), m_index, trx_id, observer);
-
-    if (m_btr_load == nullptr) {
-      set_error(DB_OUT_OF_MEMORY);
-      set_next_state();
-      return get_error();
-    }
+  /* The scan threads build the leaf pages of their ranges without it, see
+  builds_subtrees(). */
+  if (is_skip_file_sort() && !builds_subtrees() && !create_btr_load()) {
+    set_next_state();
+    return get_error();
   }
 
   set_next_state();
   ut_a(get_state() != State::INIT);
 
   return DB_SUCCESS;
+}
+
+bool Builder::create_btr_load() noexcept {
+  ut_ad(m_btr_load == nullptr);
+
+  m_btr_load =
+      ut::new_withkey<Btree_load>(ut::make_psi_memory_key(mem_key_ddl), m_index,
+                                  m_ctx.m_trx->id, m_ctx.flush_observer());
+
+  if (m_btr_load == nullptr) {
+    set_error(DB_OUT_OF_MEMORY);
+    return false;
+  }
+
+  return true;
+}
+
+bool Builder::can_build_subtrees() const noexcept {
+  ut_ad(is_skip_file_sort());
+
+  if (m_ctx.m_col_map == nullptr || m_ctx.m_add_autoinc != ULINT_UNDEFINED) {
+    return false;
+  }
+
+  const auto old_index = m_ctx.m_old_table->first_index();
+
+  if (dict_index_is_auto_gen_clust(old_index) ||
+      dict_index_is_auto_gen_clust(m_index)) {
+    return false;
+  }
+
+  const auto n_uniq = dict_index_get_n_unique(m_index);
+
+  if (n_uniq != dict_index_get_n_unique(old_index)) {
+    return false;
+  }
+
+  for (size_t i = 0; i < n_uniq; ++i) {
+    const auto old_field = old_index->get_field(i);
+    const auto new_field = m_index->get_field(i);
+
+    if (m_ctx.m_col_map[old_field->col->ind] != new_field->col->ind ||
+        old_field->prefix_len != new_field->prefix_len ||
+        old_field->is_ascending != new_field->is_ascending) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+dberr_t Builder::subtree_start(size_t thread_id) noexcept {
+  auto thread_ctx = m_thread_ctxs[thread_id];
+
+  ut_ad(thread_ctx->m_subtree == nullptr);
+  ut_ad(thread_ctx->m_key_buffer->empty());
+
+  thread_ctx->m_subtree = ut::new_withkey<Btree_load>(
+      ut::make_psi_memory_key(mem_key_ddl), m_index, m_ctx.m_trx->id,
+      m_ctx.flush_observer(), true);
+
+  if (thread_ctx->m_subtree == nullptr) {
+    set_error(DB_OUT_OF_MEMORY);
+  }
+
+  return get_error();
+}
+
+dberr_t Builder::subtree_insert(size_t thread_id) noexcept {
+  auto thread_ctx = m_thread_ctxs[thread_id];
+  auto subtree = thread_ctx->m_subtree;
+
+  /* Rows are only added between subtree_start() and subtree_finish(). */
+  ut_ad(subtree != nullptr);
+
+  if (subtree == nullptr) {
+    return DB_ERROR;
+  }
+
+  Key_sort_buffer_cursor cursor(this, thread_ctx->m_key_buffer);
+
+  auto err = cursor.open();
+
+  if (err == DB_SUCCESS) {
+    subtree->latch();
+
+    err = subtree->build(cursor);
+
+    if (err == DB_SUCCESS) {
+      err = cursor.get_err();
+    }
+
+    /* Release the leaf page, as the scan latches the pages of the old index
+    between the inserts. */
+    if (subtree->get_n_recs() > 0) {
+      subtree->release();
+    }
+  }
+
+  return err;
+}
+
+dberr_t Builder::subtree_finish(Cursor &cursor, size_t thread_id,
+                                dberr_t scan_err) noexcept {
+  auto thread_ctx = m_thread_ctxs[thread_id];
+  auto subtree = thread_ctx->m_subtree;
+
+  if (subtree == nullptr) {
+    /* subtree_start() failed. */
+    return get_error();
+  }
+
+  auto key_buffer = thread_ctx->m_key_buffer;
+
+  /* Insert the buffered rows only while the reader and the build succeed. */
+  auto err = scan_err != DB_SUCCESS ? scan_err : get_error();
+
+  if (err == DB_SUCCESS && !key_buffer->empty()) {
+    err = key_buffer_sort(thread_id);
+
+    if (err == DB_SUCCESS) {
+      err = insert_direct(cursor, thread_id);
+    }
+
+    if (err == DB_SUCCESS) {
+      m_ctx.note_max_trx_id(key_buffer->m_index);
+    }
+  }
+
+  DBUG_EXECUTE_IF("builder_subtree_finish_trigger_error", {
+    if (err == DB_SUCCESS) {
+      err = DB_OUT_OF_FILE_SPACE;
+    }
+  });
+
+  key_buffer->clear();
+
+  thread_ctx->m_subtree = nullptr;
+
+  subtree->latch();
+
+  const auto finish_err = subtree->finish(err);
+
+  if (err == DB_SUCCESS) {
+    err = finish_err;
+  }
+
+  if (err == DB_SUCCESS) {
+    try {
+      thread_ctx->m_leaf_ranges.push_back(subtree->get_leaf_range());
+    } catch (const std::bad_alloc &) {
+      err = DB_OUT_OF_MEMORY;
+    }
+  }
+
+  ut::delete_(subtree);
+
+  if (err != DB_SUCCESS && scan_err == DB_SUCCESS) {
+    /* The scan reports its own error. */
+    set_error(err);
+  }
+
+  return err;
+}
+
+dberr_t Builder::merge_subtrees() noexcept {
+  ut_ad(builds_subtrees());
+
+  Btree_load::Leaf_ranges ranges{};
+
+  for (auto thread_ctx : m_thread_ctxs) {
+    /* The scan finishes the leaf pages of every range it reads. An open range
+    here would leave its rows out of the index. */
+    ut_ad(thread_ctx->m_subtree == nullptr);
+
+    if (thread_ctx->m_subtree != nullptr) {
+      set_error(DB_ERROR);
+      return get_error();
+    }
+
+    try {
+      ranges.insert(ranges.end(), thread_ctx->m_leaf_ranges.begin(),
+                    thread_ctx->m_leaf_ranges.end());
+    } catch (const std::bad_alloc &) {
+      set_error(DB_OUT_OF_MEMORY);
+      return get_error();
+    }
+
+    thread_ctx->m_leaf_ranges.clear();
+  }
+
+  Btree_load btr_load(m_index, m_ctx.m_trx->id, m_ctx.flush_observer());
+
+  const auto err = btr_load.build_from_leaves(ranges);
+
+  if (err != DB_SUCCESS) {
+    set_error(err);
+  }
+
+  return get_error();
 }
 
 void Builder::fts_add_doc_id(dfield_t *dst, const dict_field_t *src,
@@ -1325,6 +1527,10 @@ dberr_t Builder::insert_direct(Cursor &cursor, size_t thread_id) noexcept {
     }
   }
 
+  if (builds_subtrees()) {
+    return subtree_insert(thread_id);
+  }
+
   DBUG_EXECUTE_IF("builder_insert_direct_no_builder",
                   { static_cast<void>(handle_error(DB_ERROR)); });
 
@@ -1486,7 +1692,9 @@ dberr_t Builder::add_to_key_buffer(Copy_ctx &ctx,
     return err;
   }
 
-  if (is_skip_file_sort()) {
+  /* The scan threads build the leaf pages of their ranges only when the
+  primary key is unchanged, so that the rows cannot have duplicates. */
+  if (is_skip_file_sort() && !builds_subtrees()) {
     ut_a(!key_buffer->empty());
     auto &fields = key_buffer->back();
 
@@ -1541,8 +1749,10 @@ dberr_t Builder::bulk_add_row(Cursor &cursor, Row &row, size_t thread_id,
       }
       /* Need to make room, flush the current key buffer to disk and retry. */
       ut_a(!key_buffer->empty());
-    } else if (unlikely(thread_ctx->m_n_recs == 0 && key_buffer->empty())) {
-      /* Table is empty. */
+    } else if (unlikely(key_buffer->empty() &&
+                        (thread_ctx->m_n_recs == 0 || builds_subtrees()))) {
+      /* Table is empty, or subtree_finish() has already inserted the rows of
+      the thread's last scan range. */
       return DB_END_OF_INDEX;
     }
 
@@ -2182,6 +2392,12 @@ void Builder::fallback_to_single_thread() noexcept {
     }
   }
   m_thread_ctxs.resize(1);
+
+  /* One thread inserts the rows of a clustered index that skips the file sort
+  directly, see init(). */
+  if (is_skip_file_sort() && m_btr_load == nullptr) {
+    static_cast<void>(create_btr_load());
+  }
 }
 
 void Builder::set_next_state() noexcept {

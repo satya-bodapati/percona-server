@@ -452,6 +452,15 @@ dberr_t Loader::scan_and_build_indexes() noexcept {
     /* Close the mtr and release any locks, wait for FTS etc. */
     err = cursor->finish(err);
 
+    /* Link the leaf pages that the scan threads built and build the levels
+    above them. Errors are reported with my_error(), so this runs here in the
+    connection thread. */
+    for (auto builder : m_builders) {
+      if (err == DB_SUCCESS && builder->builds_subtrees()) {
+        err = builder->merge_subtrees();
+      }
+    }
+
     DBUG_EXECUTE_IF("force_virtual_col_build_fail",
                     err = DB_COMPUTE_VALUE_FAILED;);
 

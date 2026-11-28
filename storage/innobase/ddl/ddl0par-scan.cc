@@ -104,11 +104,11 @@ dberr_t Parallel_cursor::scan(Builders &builders) noexcept {
 
     if (use_n_threads > 1) {
       for (auto &builder : builders) {
-        if (builder->is_skip_file_sort() || builder->is_spatial_index()) {
-          /* Note: Parallel scan will break the order. If in the future we
-          decide to force a parallel scan then we will need to force a file
-          sort later. Or, figure out how to "stitch" the lists together after
-          the dumping the rows from the scan. */
+        if ((builder->is_skip_file_sort() && !builder->can_build_subtrees()) ||
+            builder->is_spatial_index()) {
+          /* Note: Parallel scan will break the order. A clustered index
+          that skips the file sort is built in parallel only as the leaf
+          pages of each scan range, which are linked after the scan. */
           m_single_threaded_mode = true;
           break;
         }
@@ -263,24 +263,55 @@ dberr_t Parallel_cursor::scan(Builders &builders) noexcept {
 
   size_t nr{};
 
-  /* current_thread is a thread local variable. Set current_thd it
-  to the user thread's THD  instance so that the debug sync calls
-  will trigger for the spawned threads too. */
-  IF_DEBUG(reader.set_start_callback([&](Thread_ctx *thread_ctx) {
+  reader.set_start_callback([&](Thread_ctx *thread_ctx) {
     if (thread_ctx->get_state() == Parallel_reader::State::THREAD) {
-      current_thd = m_ctx.thd();
+      /* current_thread is a thread local variable. Set current_thd it
+      to the user thread's THD  instance so that the debug sync calls
+      will trigger for the spawned threads too. */
+      IF_DEBUG(current_thd = m_ctx.thd();)
+    } else if (thread_ctx->get_state() == Parallel_reader::State::CTX) {
+      /* The thread starts reading a new key range. */
+      for (auto builder : builders) {
+        if (builder->builds_subtrees()) {
+          const auto err = builder->subtree_start(thread_ctx->m_thread_id);
+          if (err != DB_SUCCESS) {
+            return err;
+          }
+        }
+      }
     }
     return DB_SUCCESS;
-  });)
+  });
 
   /* Called when a thread finishes traversing a page and when it completes. */
   reader.set_finish_callback([&](Thread_ctx *thread_ctx) {
+    dberr_t err{DB_SUCCESS};
+    const auto thread_id = thread_ctx->m_thread_id;
+
+    if (thread_ctx->get_state() == Parallel_reader::State::CTX) {
+      /* The thread finished reading a key range, also on an error. No page
+      latches are held here, the range's mtr is committed. Finish the leaf
+      pages of the range in this thread, which latched them. */
+      const auto scan_err =
+          reader.is_error_set() ? reader.get_error_state() : DB_SUCCESS;
+
+      for (auto builder : builders) {
+        if (builder->builds_subtrees()) {
+          const auto finish_err =
+              builder->subtree_finish(*this, thread_id, scan_err);
+
+          if (err == DB_SUCCESS) {
+            err = finish_err;
+          }
+        }
+      }
+
+      return err;
+    }
+
     if (reader.is_error_set()) {
       return reader.get_error_state();
     }
-
-    dberr_t err{DB_SUCCESS};
-    const auto thread_id = thread_ctx->m_thread_id;
 
     switch (thread_ctx->get_state()) {
       case Parallel_reader::State::PAGE:
@@ -319,8 +350,6 @@ dberr_t Parallel_cursor::scan(Builders &builders) noexcept {
       }
 
       case Parallel_reader::State::CTX:
-        return DB_SUCCESS;
-
       case Parallel_reader::State::UNKNOWN:
         ut_error;
     }

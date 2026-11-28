@@ -76,12 +76,23 @@ class Btree_load : private ut::Non_copyable {
   using Page_loaders =
       std::vector<Page_loader_ptr, ut::allocator<Page_loader_ptr>>;
 
+  /** First and last leaf page of a key range of an index. */
+  using Leaf_range = std::pair<page_no_t, page_no_t>;
+  using Leaf_ranges = std::vector<Leaf_range, ut::allocator<Leaf_range>>;
+
   /** Constructor
   @param[in]    index                     B-tree index.
   @param[in]    trx_id                  Transaction id.
-  @param[in]    observer                Flush observer */
-  Btree_load(dict_index_t *index, trx_id_t trx_id,
-             Flush_observer *observer) noexcept;
+  @param[in]    observer                Flush observer
+  @param[in]    leaves_only             Build only the leaf pages of one key
+                                        range of the index, while other
+                                        threads build the leaf pages of the
+                                        other ranges: hold no index latch,
+                                        insert no node pointers and leave the
+                                        root page alone. build_from_leaves()
+                                        builds the levels above. */
+  Btree_load(dict_index_t *index, trx_id_t trx_id, Flush_observer *observer,
+             bool leaves_only = false) noexcept;
 
   /** Destructor */
   ~Btree_load() noexcept;
@@ -113,6 +124,21 @@ class Btree_load : private ut::Non_copyable {
   /** Public getter function to return number of records inserted
   @return Number of records inserted */
   [[nodiscard]] inline uint64_t get_n_recs() noexcept { return m_n_recs; }
+
+  /** @return the first and last leaf page that a leaves_only builder built,
+  after finish(), or FIL_NULL if it built none */
+  [[nodiscard]] Leaf_range get_leaf_range() const noexcept {
+    return {m_first_leaf, m_last_leaf};
+  }
+
+  /** Build the levels above the leaf pages of an index that leaves_only
+  builders built for its key ranges: order the ranges by their first record,
+  link the leaf pages of adjacent ranges, insert a node pointer to each leaf
+  page in key order, and copy the top page to the root page. This builder
+  must be new and not leaves_only.
+  @param[in,out] ranges         Leaf ranges, in any order; reordered.
+  @return DB_SUCCESS or error code */
+  [[nodiscard]] dberr_t build_from_leaves(Leaf_ranges &ranges) noexcept;
 
  private:
   /** Set the root page on completion.
@@ -161,6 +187,12 @@ class Btree_load : private ut::Non_copyable {
   /** Log free check */
   void log_free_check() noexcept;
 
+  /** Link the last leaf page of a key range to the first leaf page of the
+  next range.
+  @param[in] last               Last leaf page of a range.
+  @param[in] first              First leaf page of the next range. */
+  void link_leaves(page_no_t last, page_no_t first) noexcept;
+
   /** Btree page bulk load finish. Commits the last page in each level
   if no error occurs. Also releases all page bulks.
   @param[in]  err               Whether bulk load was successful until now
@@ -187,6 +219,16 @@ class Btree_load : private ut::Non_copyable {
 
   /** Page cursor vector for all level */
   Page_loaders m_page_loaders{};
+
+  /** Whether this builds only the leaf pages of a key range, see the
+  constructor. */
+  bool m_leaves_only{};
+
+  /** First leaf page, for get_leaf_range(). */
+  page_no_t m_first_leaf{FIL_NULL};
+
+  /** Last leaf page, for get_leaf_range(). */
+  page_no_t m_last_leaf{FIL_NULL};
 
   /** State of the index. Used for asserting at the end of a
   bulk load operation to ensure that the online status of the

@@ -423,9 +423,13 @@ dberr_t btr_store_big_rec_extern_fields(trx_t *trx, btr_pcur_t *pcur,
   ut_ad(rec_offs_validate(rec, index, offsets));
   ut_ad(rec_offs_any_extern(offsets));
   ut_ad(btr_mtr);
+  /* A bulk load that skips redo builds an index that no other thread
+  reads. A builder of a key range holds no index latch until
+  rec_block_unfix() takes it. */
   ut_ad(mtr_memo_contains_flagged(btr_mtr, dict_index_get_lock(index),
                                   MTR_MEMO_X_LOCK | MTR_MEMO_SX_LOCK) ||
-        index->table->is_intrinsic() || !index->is_committed());
+        index->table->is_intrinsic() || !index->is_committed() ||
+        (op == OPCODE_INSERT_BULK && fil_space_is_redo_skipped(index->space)));
   ut_ad(
       mtr_is_block_fix(btr_mtr, rec_block, MTR_MEMO_PAGE_X_FIX, index->table));
   ut_ad(buf_block_get_frame(rec_block) == page_align(rec));

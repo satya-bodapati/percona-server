@@ -32,12 +32,16 @@ this program; if not, write to the Free Software Foundation, Inc.,
  *******************************************************/
 
 #include "btr0load.h"
+
+#include <algorithm>
+
 #include "btr0btr.h"
 #include "btr0cur.h"
 #include "btr0pcur.h"
 #include "ibuf0ibuf.h"
 #include "lob0lob.h"
 #include "log0chkp.h"
+#include "rem0cmp.h"
 
 namespace ddl {
 /** Innodb B-tree index fill factor for bulk load. */
@@ -71,15 +75,19 @@ class Page_load : private ut::Non_copyable {
   @param[in]    trx_id                  Transaction id
   @param[in]    page_no                 Page number
   @param[in]    level                     Page level
-  @param[in]    observer                Flush observer */
+  @param[in]    observer                Flush observer
+  @param[in]    latch_index             Whether to X-latch the index when it
+                                        is not in online DDL */
   Page_load(dict_index_t *index, trx_id_t trx_id, page_no_t page_no,
-            size_t level, Flush_observer *observer) noexcept
+            size_t level, Flush_observer *observer,
+            bool latch_index = true) noexcept
       : m_index(index),
         m_trx_id(trx_id),
         m_page_no(page_no),
         m_level(level),
         m_is_comp(dict_table_is_comp(index->table)),
         m_flush_observer(observer),
+        m_latch_index(latch_index),
         m_n_blocks_buf_fixed(0) {
     ut_ad(!dict_index_is_spatial(m_index));
   }
@@ -279,6 +287,9 @@ class Page_load : private ut::Non_copyable {
   /** Flush observer */
   Flush_observer *m_flush_observer{};
 
+  /** Whether to X-latch the index when it is not in online DDL. */
+  const bool m_latch_index{};
+
   /** Last record assigned to a slot. */
   rec_t *m_last_slotted_rec{};
 
@@ -310,7 +321,7 @@ dberr_t Page_load::init() noexcept {
 
   mtr->start();
 
-  if (!dict_index_is_online_ddl(m_index)) {
+  if (m_latch_index && !dict_index_is_online_ddl(m_index)) {
     mtr->x_lock(dict_index_get_lock(m_index), UT_LOCATION_HERE);
   }
 
@@ -598,6 +609,13 @@ bool Page_load::compress() noexcept {
   ut_ad(!m_modified);
   ut_ad(m_page_zip != nullptr);
 
+  /* Split each leaf page until it holds one record. */
+  DBUG_EXECUTE_IF("btr_load_compress_fail", {
+    if (m_level == 0 && m_rec_no > 1) {
+      return false;
+    }
+  });
+
   return page_zip_compress(m_page_zip, m_page, m_index, page_zip_level, m_mtr);
 }
 
@@ -831,7 +849,7 @@ void Page_load::release() noexcept {
 void Page_load::latch() noexcept {
   m_mtr->start();
 
-  if (!dict_index_is_online_ddl(m_index)) {
+  if (m_latch_index && !dict_index_is_online_ddl(m_index)) {
     m_mtr->x_lock(dict_index_get_lock(m_index), UT_LOCATION_HERE);
   }
 
@@ -908,7 +926,8 @@ dberr_t Btree_load::page_split(Page_load *page_loader,
 
   /* 2. create a new page. */
   Page_load new_page_loader(m_index, m_trx_id, FIL_NULL,
-                            page_loader->get_level(), m_flush_observer);
+                            page_loader->get_level(), m_flush_observer,
+                            !m_leaves_only);
 
   err = new_page_loader.init();
 
@@ -953,6 +972,11 @@ dberr_t Btree_load::page_commit(Page_load *page_loader,
     /* Suppose a page is released and latched again, we need to
     mark it modified in mini-transaction.  */
     page_loader->set_next(FIL_NULL);
+
+    if (m_leaves_only) {
+      /* The last leaf page, or the page that page_split() splits off it. */
+      m_last_leaf = page_loader->get_page_no();
+    }
   }
 
   /* Assert that no locks are held during bulk load operation
@@ -970,8 +994,9 @@ dberr_t Btree_load::page_commit(Page_load *page_loader,
     return page_split(page_loader, next_page_loader);
   }
 
-  /* Insert node pointer to father page. */
-  if (insert_father) {
+  /* Insert node pointer to father page. A leaves_only builder inserts none:
+  build_from_leaves() does. */
+  if (insert_father && !m_leaves_only) {
     auto node_ptr = page_loader->get_node_ptr();
     const dberr_t err = insert(node_ptr, page_loader->get_level() + 1);
 
@@ -999,8 +1024,11 @@ void Btree_load::log_free_check() noexcept {
 }
 
 Btree_load::Btree_load(dict_index_t *index, trx_id_t trx_id,
-                       Flush_observer *observer) noexcept
-    : m_index(index), m_trx_id(trx_id), m_flush_observer(observer) {
+                       Flush_observer *observer, bool leaves_only) noexcept
+    : m_index(index),
+      m_trx_id(trx_id),
+      m_flush_observer(observer),
+      m_leaves_only(leaves_only) {
   ut_a(m_flush_observer != nullptr);
   ut_d(fil_space_inc_redo_skipped_count(m_index->space));
   ut_d(m_index_online = m_index->online_status);
@@ -1037,9 +1065,9 @@ dberr_t Btree_load::prepare_space(Page_load *&page_loader, size_t level,
   /* Create a sibling page_loader. */
   ut::unique_ptr<Page_load> sibling_page_loader_ptr;
   try {
-    sibling_page_loader_ptr =
-        ut::make_unique<Page_load>(UT_NEW_THIS_FILE_PSI_KEY, m_index, m_trx_id,
-                                   FIL_NULL, level, m_flush_observer);
+    sibling_page_loader_ptr = ut::make_unique<Page_load>(
+        UT_NEW_THIS_FILE_PSI_KEY, m_index, m_trx_id, FIL_NULL, level,
+        m_flush_observer, !m_leaves_only);
   } catch (const std::bad_alloc &) {
     return DB_OUT_OF_MEMORY;
   }
@@ -1102,9 +1130,9 @@ dberr_t Btree_load::insert(dtuple_t *tuple, size_t level) noexcept {
   if (level + 1 > m_page_loaders.size()) {
     ut::unique_ptr<Page_load> page_loader;
     try {
-      page_loader = ut::make_unique<Page_load>(UT_NEW_THIS_FILE_PSI_KEY,
-                                               m_index, m_trx_id, FIL_NULL,
-                                               level, m_flush_observer);
+      page_loader = ut::make_unique<Page_load>(
+          UT_NEW_THIS_FILE_PSI_KEY, m_index, m_trx_id, FIL_NULL, level,
+          m_flush_observer, !m_leaves_only);
     } catch (const std::bad_alloc &) {
       return DB_OUT_OF_MEMORY;
     }
@@ -1113,6 +1141,10 @@ dberr_t Btree_load::insert(dtuple_t *tuple, size_t level) noexcept {
 
     if (err != DB_SUCCESS) {
       return err;
+    }
+
+    if (level == 0) {
+      m_first_leaf = page_loader->get_page_no();
     }
 
     DEBUG_SYNC_C("bulk_load_insert");
@@ -1206,6 +1238,11 @@ dberr_t Btree_load::finalize_page_loads(dberr_t err,
   /* Finish all page bulks */
   for (size_t level = 0; level <= m_root_level; level++) {
     auto page_loader = m_page_loaders[level].get();
+    if (page_loader == nullptr) {
+      /* build_from_leaves(): the leaf pages are already built. */
+      ut_ad(level == 0);
+      continue;
+    }
     if (level > 0) {
       page_loader->latch();
     }
@@ -1288,7 +1325,10 @@ dberr_t Btree_load::finish(dberr_t err) noexcept {
 
   err = finalize_page_loads(err, last_page_no);
 
-  if (err == DB_SUCCESS) {
+  if (m_leaves_only) {
+    /* The root page is built by build_from_leaves(). */
+    ut_ad(m_root_level == 0);
+  } else if (err == DB_SUCCESS) {
     err = load_root_page(last_page_no);
   }
 
@@ -1298,9 +1338,154 @@ dberr_t Btree_load::finish(dberr_t err) noexcept {
   return err;
 }
 
+void Btree_load::link_leaves(page_no_t last, page_no_t first) noexcept {
+  const page_size_t page_size(dict_table_page_size(m_index->table));
+  const auto space = dict_index_get_space(m_index);
+
+  mtr_t mtr;
+  mtr.start();
+  mtr.x_lock(dict_index_get_lock(m_index), UT_LOCATION_HERE);
+  mtr.set_log_mode(MTR_LOG_NO_REDO);
+  mtr.set_flush_observer(m_flush_observer);
+
+  auto left = btr_block_get(page_id_t(space, last), page_size, RW_X_LATCH,
+                            UT_LOCATION_HERE, m_index, &mtr);
+  auto right = btr_block_get(page_id_t(space, first), page_size, RW_X_LATCH,
+                             UT_LOCATION_HERE, m_index, &mtr);
+
+  ut_ad(btr_page_get_next(buf_block_get_frame(left), &mtr) == FIL_NULL);
+  ut_ad(btr_page_get_prev(buf_block_get_frame(right), &mtr) == FIL_NULL);
+
+  btr_page_set_next(buf_block_get_frame(left), buf_block_get_page_zip(left),
+                    first, &mtr);
+  btr_page_set_prev(buf_block_get_frame(right), buf_block_get_page_zip(right),
+                    last, &mtr);
+
+  mtr.commit();
+}
+
 /** The transaction interrupted check is expensive, we check after this
 many rows. */
 static constexpr uint64_t TRX_INTERRUPTED_CHECK = 25000;
+
+dberr_t Btree_load::build_from_leaves(Leaf_ranges &ranges) noexcept {
+  ut_ad(!m_leaves_only);
+  ut_ad(m_page_loaders.empty());
+
+  const page_size_t page_size(dict_table_page_size(m_index->table));
+  const auto space = dict_index_get_space(m_index);
+
+  /* A range without rows built no leaf page. */
+  ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
+                              [](const Leaf_range &range) {
+                                return range.first == FIL_NULL;
+                              }),
+               ranges.end());
+
+  if (ranges.empty()) {
+    /* The index is empty, and so is its root page. */
+    return DB_SUCCESS;
+  }
+
+  ib::info(ER_BULK_LOADER_INFO) << "Linking " << ranges.size()
+                                << " leaf ranges of index " << m_index->name;
+
+  auto heap = mem_heap_create(1024, UT_LOCATION_HERE);
+
+  /* The ranges are disjoint: order them by the first record of their first
+  leaf page. */
+  std::sort(ranges.begin(), ranges.end(),
+            [&](const Leaf_range &a, const Leaf_range &b) {
+              if (a.first == b.first) {
+                return false;
+              }
+
+              mtr_t mtr;
+              mtr.start();
+              mtr_s_lock(dict_index_get_lock(m_index), &mtr, UT_LOCATION_HERE);
+
+              const rec_t *recs[2];
+              ulint *offsets[2];
+              const page_no_t page_nos[2] = {a.first, b.first};
+
+              for (size_t i = 0; i < 2; ++i) {
+                auto block =
+                    btr_block_get(page_id_t(space, page_nos[i]), page_size,
+                                  RW_S_LATCH, UT_LOCATION_HERE, m_index, &mtr);
+                recs[i] = page_rec_get_next(
+                    page_get_infimum_rec(buf_block_get_frame(block)));
+                offsets[i] =
+                    rec_get_offsets(recs[i], m_index, nullptr, ULINT_UNDEFINED,
+                                    UT_LOCATION_HERE, &heap);
+              }
+
+              const bool less = cmp_rec_rec(recs[0], recs[1], offsets[0],
+                                            offsets[1], m_index, false) < 0;
+              mtr.commit();
+              mem_heap_empty(heap);
+              return less;
+            });
+
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    link_leaves(ranges[i - 1].second, ranges[i].first);
+  }
+
+  if (ranges.size() == 1 && ranges[0].first == ranges[0].second) {
+    /* One leaf page becomes the root page, as when one builder builds the
+    index. */
+    mem_heap_free(heap);
+    return load_root_page(ranges[0].first);
+  }
+
+  /* Insert a node pointer to each leaf page into level 1. Level 0 has no
+  Page_load: the leaf pages are built. */
+  try {
+    m_page_loaders.resize(1);
+  } catch (const std::bad_alloc &) {
+    mem_heap_free(heap);
+    return DB_OUT_OF_MEMORY;
+  }
+
+  dberr_t err{DB_SUCCESS};
+  uint64_t interrupt_check{};
+
+  for (auto page_no = ranges.front().first;
+       page_no != FIL_NULL && err == DB_SUCCESS;) {
+    /* No latches are held here. The page allocations of the upper levels
+    write redo. */
+    ::log_free_check();
+
+    if (!(interrupt_check++ % TRX_INTERRUPTED_CHECK) &&
+        m_flush_observer->check_interrupted()) {
+      err = DB_INTERRUPTED;
+      break;
+    }
+
+    mtr_t mtr;
+    mtr.start();
+
+    auto block = btr_block_get(page_id_t(space, page_no), page_size, RW_S_LATCH,
+                               UT_LOCATION_HERE, m_index, &mtr);
+    auto page = buf_block_get_frame(block);
+
+    /* The fields of the node pointer are copied to the heap. */
+    auto node_ptr = dict_index_build_node_ptr(
+        m_index, page_rec_get_next(page_get_infimum_rec(page)), page_no, heap,
+        0);
+    const auto next_page_no = btr_page_get_next(page, &mtr);
+
+    mtr.commit();
+
+    err = insert(node_ptr, 1);
+
+    mem_heap_empty(heap);
+    page_no = next_page_no;
+  }
+
+  mem_heap_free(heap);
+
+  return finish(err);
+}
 
 dberr_t Btree_load::build(Cursor &cursor) noexcept {
   dberr_t err;

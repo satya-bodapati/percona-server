@@ -159,6 +159,48 @@ struct Builder {
     return m_ctx.m_skip_pk_sort && m_sort_index->is_clustered();
   }
 
+  /** Check if the clustered index, whose rows arrive in key order, can be
+  built by the parallel scan threads, which build the leaf pages of each scan
+  range with a Btree_load each, linked after the scan. This needs the scan
+  ranges to map to disjoint key ranges of the new index and no row to be
+  rejected as a duplicate, so the primary key must be unchanged and no
+  AUTO_INCREMENT column added.
+  @return true if the index can be built in parallel. */
+  [[nodiscard]] bool can_build_subtrees() const noexcept;
+
+  /** Create the loader that inserts the rows of a clustered index that skips
+  the file sort with one thread.
+  @return true on success, false with the error set. */
+  [[nodiscard]] bool create_btr_load() noexcept;
+
+  /** Start building the leaf pages of the scan range that a thread starts to
+  read.
+  @param[in] thread_id          ID of the scan thread.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t subtree_start(size_t thread_id) noexcept;
+
+  /** Insert the rows that a thread has buffered from its scan range and
+  finish the leaf pages of the range. If the reader has already failed, only
+  release the leaf pages.
+  @param[in,out] cursor         Current scan cursor.
+  @param[in] thread_id          ID of the scan thread.
+  @param[in] scan_err           Error state of the reader, or DB_SUCCESS.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t subtree_finish(Cursor &cursor, size_t thread_id,
+                                       dberr_t scan_err) noexcept;
+
+  /** Link the leaf pages that the scan threads built and build the levels
+  above them.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t merge_subtrees() noexcept;
+
+  /** @return true if the scan threads build the leaf pages of their scan
+  ranges: Parallel_cursor::scan() reads with more than one thread an index
+  that skips the file sort only when can_build_subtrees(). */
+  [[nodiscard]] bool builds_subtrees() const noexcept {
+    return is_skip_file_sort() && m_thread_ctxs.size() > 1;
+  }
+
   /** FTS: Sort and insert the rows read.
   @return DB_SUCCESS or error code. */
   [[nodiscard]] dberr_t fts_sort_and_build() noexcept;
@@ -271,6 +313,13 @@ struct Builder {
 
     /** For converting columns to the REDUNDANT row format. */
     Scoped_heap m_conv_heap{};
+
+    /** Builder of the leaf pages of the scan range that the thread is
+    reading, see Builder::can_build_subtrees(). */
+    Btree_load *m_subtree{};
+
+    /** Leaf pages of the scan ranges that the thread has finished. */
+    Btree_load::Leaf_ranges m_leaf_ranges{};
   };
 
   using Allocator = ut::allocator<Thread_ctx *>;
@@ -329,6 +378,12 @@ struct Builder {
   @return DB_SUCCESS or error code. */
   [[nodiscard]] dberr_t bulk_add_row(Cursor &cursor, Row &row, size_t thread_id,
                                      Latch_release &&latch_release) noexcept;
+
+  /** Insert the rows in a thread's key buffer into the leaf pages of its
+  scan range.
+  @param[in] thread_id          ID of the scan thread.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t subtree_insert(size_t thread_id) noexcept;
 
   /** Clear the heap used for virtual columns. */
   void clear_virtual_heap() noexcept { m_v_heap.clear(); }
