@@ -1,0 +1,168 @@
+#
+# With more than one DDL thread, a secondary index that ALTER TABLE builds from
+# sorted files is merged in batches of consecutive rows. The DDL threads build
+# the leaf pages of each batch, and the leaf ranges are linked after the merge.
+# ddl_small_batches allows batches below the minimum size, and a small
+# innodb_ddl_buffer_size makes small batches.
+#
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_innodb_16k.inc
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let ARP_RESET= 1
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_RESET=
+
+SET GLOBAL DEBUG = '+d,ddl_small_batches';
+SET SESSION innodb_ddl_threads = 4;
+SET SESSION innodb_parallel_read_threads = 4;
+SET SESSION innodb_ddl_buffer_size = 65536;
+SET SESSION cte_max_recursion_depth = 100000;
+
+CREATE TABLE t1 (
+  id INT NOT NULL PRIMARY KEY,
+  a INT,
+  b VARCHAR(200),
+  c INT,
+  v INT AS (a + c) VIRTUAL,
+  j JSON
+) ENGINE=InnoDB;
+
+INSERT INTO t1 (id, a, b, c, j)
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40000)
+  SELECT n, n % 1000, REPEAT(CHAR(97 + n % 26), n % 150), IF(n % 7 = 0, NULL, n),
+         JSON_ARRAY(n % 50, n % 51)
+  FROM seq;
+
+--echo #
+--echo # ADD INDEX: a prefix and a descending column, a unique index with many
+--echo # NULL keys and a virtual column. A multi-valued index adds a hidden
+--echo # virtual column, which takes an ALTER TABLE of its own.
+--echo #
+ALTER TABLE t1 ADD INDEX ka (a), ADD INDEX kb (b(100), a DESC),
+  ADD UNIQUE INDEX kc (c), ADD INDEX kv (v), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 ADD INDEX kj ((CAST(j->'$' AS UNSIGNED ARRAY))), ALGORITHM=INPLACE;
+CHECK TABLE t1;
+
+let $count_indexes =
+  SELECT (SELECT COUNT(*) FROM t1 FORCE INDEX (ka) WHERE a >= 0) AS ka,
+         (SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b >= '') AS kb,
+         (SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c IS NULL OR c > 0) AS kc,
+         (SELECT COUNT(*) FROM t1 FORCE INDEX (kv) WHERE v IS NULL OR v >= 0) AS kv,
+         (SELECT COUNT(*) FROM t1 FORCE INDEX (kj) WHERE 7 MEMBER OF (j->'$')) AS kj,
+         (SELECT COUNT(*) FROM t1 WHERE 7 MEMBER OF (j->'$')) AS j7;
+--eval $count_indexes
+
+--let ARP_INDEX= ka
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_INDEX= kb
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_INDEX= kc
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_INDEX= kv
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_INDEX= kj
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+
+--echo # A duplicate key of a unique index fails the build.
+ALTER TABLE t1 DROP INDEX kc;
+INSERT INTO t1 (id, a, b, c, j) VALUES (40001, 1, 'dup', 39000, '[1]');
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD UNIQUE INDEX kc (c), ALGORITHM=INPLACE;
+DELETE FROM t1 WHERE id = 40001;
+ALTER TABLE t1 ADD UNIQUE INDEX kc (c), ALGORITHM=INPLACE;
+--let ARP_INDEX= kc
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+
+--echo # A batch fails, as on a full disk: the table is unchanged.
+--echo # The DDL threads take the global debug settings.
+SET GLOBAL DEBUG = '+d,ddl_batch_load_fail';
+--error ER_RECORD_FILE_FULL
+ALTER TABLE t1 ADD INDEX kd (b, a), ALGORITHM=INPLACE;
+SET GLOBAL DEBUG = '-d,ddl_batch_load_fail';
+SHOW CREATE TABLE t1;
+CHECK TABLE t1;
+
+--echo #
+--echo # Online ADD INDEX with concurrent DML. t2 gets the same DML.
+--echo #
+CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, a INT, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t2 SELECT id, a, b FROM t1;
+
+--connect (con1, localhost, root,,)
+--connection default
+SET DEBUG_SYNC = 'ddl_btree_build_interrupt SIGNAL building WAIT_FOR dml_done';
+--send ALTER TABLE t1 ADD INDEX kab (a, b(100)), ALGORITHM=INPLACE, LOCK=NONE
+
+--connection con1
+SET DEBUG_SYNC = 'now WAIT_FOR building';
+DELETE FROM t1 WHERE id BETWEEN 1000 AND 1999;
+DELETE FROM t2 WHERE id BETWEEN 1000 AND 1999;
+UPDATE t1 SET a = a + 1, b = CONCAT(b, 'u') WHERE id % 100 = 0;
+UPDATE t2 SET a = a + 1, b = CONCAT(b, 'u') WHERE id % 100 = 0;
+INSERT INTO t1 (id, a, b, c, j) VALUES (50000, 5, 'new', 50000, '[5]');
+INSERT INTO t2 VALUES (50000, 5, 'new');
+SET DEBUG_SYNC = 'now SIGNAL dml_done';
+
+--connection default
+--reap
+SET DEBUG_SYNC = 'RESET';
+CHECK TABLE t1;
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t1 FORCE INDEX (kab);
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t2;
+--let ARP_INDEX= kab
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+DROP TABLE t2;
+
+--echo #
+--echo # OPTIMIZE TABLE builds the secondary indexes in batches. The table has
+--echo # indexed virtual columns, so the scan, and the clustered index, use one
+--echo # thread.
+--echo #
+OPTIMIZE TABLE t1;
+CHECK TABLE t1;
+--eval $count_indexes
+--let ARP_INDEX= PRIMARY
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_INDEX= kb
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+
+--echo # COMPRESSED and REDUNDANT.
+ALTER TABLE t1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8, ALGORITHM=INPLACE;
+CHECK TABLE t1;
+--eval $count_indexes
+ALTER TABLE t1 ROW_FORMAT=REDUNDANT, KEY_BLOCK_SIZE=0, ALGORITHM=INPLACE;
+CHECK TABLE t1;
+--eval $count_indexes
+--let ARP_INDEX= kb
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+
+--echo # Each compressed leaf page splits, also the last leaf page of a batch.
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT, b VARCHAR(200))
+  ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
+INSERT INTO t3 SELECT id, a, b FROM t1 WHERE id <= 3000;
+SET GLOBAL DEBUG = '+d,btr_load_compress_fail';
+ALTER TABLE t3 ADD INDEX k3 (b, a), ALGORITHM=INPLACE;
+SET GLOBAL DEBUG = '-d,btr_load_compress_fail';
+CHECK TABLE t3;
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t3 FORCE INDEX (k3);
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t3;
+--let ARP_INDEX= k3
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+DROP TABLE t3;
+
+--echo #
+--echo # One DDL thread builds the index without batches.
+--echo #
+SET SESSION innodb_ddl_threads = 1;
+ALTER TABLE t1 ADD INDEX ke (b(100), c), ALGORITHM=INPLACE;
+CHECK TABLE t1;
+SELECT COUNT(*) FROM t1 FORCE INDEX (ke) WHERE b >= '';
+--let ARP_INDEX= ke
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+
+DROP TABLE t1;
+--disconnect con1
+SET GLOBAL DEBUG = '-d,ddl_small_batches';
+--remove_file $MYSQLTEST_VARDIR/tmp/alter_rebuild_parallel.start

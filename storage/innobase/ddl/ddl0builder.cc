@@ -30,6 +30,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 Created 2020-11-01 by Sunny Bains. */
 
 #include <debug_sync.h>
+#include <deque>
 #include <mutex>
 #include "clone0api.h"
 #include "ddl0fts.h"
@@ -662,6 +663,13 @@ Builder::Builder(ddl::Context &ctx, Loader &loader, size_t i) noexcept
 }
 
 Builder::~Builder() noexcept {
+  if (m_batches != nullptr) {
+    /* The tasks stopped on an error before the last batch was built. Its
+    merge cursor reads the files of the thread contexts. */
+    ut::delete_(m_batches);
+    m_batches = nullptr;
+  }
+
   for (auto thread_ctx : m_thread_ctxs) {
     ut::delete_(thread_ctx);
   }
@@ -2057,37 +2065,147 @@ dberr_t Builder::check_duplicates(Thread_ctxs &dupcheck, Dup *dup) noexcept {
   return err == DB_END_OF_INDEX ? DB_SUCCESS : err;
 }
 
-dberr_t Builder::btree_build() noexcept {
-  ut_a(!is_skip_file_sort());
+/** Merge of the sorted files of a secondary index into batches of
+consecutive rows. A task merges one batch at a time and queues the next merge;
+other tasks build the leaf pages of the batches with Btree_load in leaves_only
+mode, and the task that finishes the last batch after the merge ends links the
+leaf ranges with Btree_load::build_from_leaves(). */
+struct Builder::Batches {
+  /** Constructor.
+  @param[in,out] builder        Index builder.
+  @param[in] batch_size         Size of a batch in bytes.
+  @param[in] max_queued         Batches to queue before the merge builds one
+                                itself. */
+  Batches(Builder *builder, size_t batch_size, size_t max_queued) noexcept
+      : m_dup({builder->index(), builder->ctx().m_table,
+               builder->ctx().m_col_map, 0}),
+        m_cursor(builder, &m_dup, builder->m_local_stage),
+        m_batch_size(batch_size),
+        m_max_queued(max_queued) {}
 
-  DDL_DEBUG_SYNC(m_ctx, "ddl_btree_build_interrupt");
-  if (m_local_stage != nullptr) {
-    m_local_stage->begin_phase_insert();
+  /** Destructor. */
+  ~Batches() noexcept {
+    for (auto batch : m_queue) {
+      ut::delete_(batch);
+    }
   }
 
-  auto observer = m_ctx.m_trx->flush_observer;
-  Dup dup = {m_index, m_ctx.m_table, m_ctx.m_col_map, 0};
-  Merge_cursor cursor(this, &dup, m_local_stage);
+  /** For reporting duplicates of a unique index. */
+  Dup m_dup;
+
+  /** Merge of the sorted files. */
+  Merge_cursor m_cursor;
+
+  /** Number of rows in the sorted files. */
+  uint64_t m_n_rows{};
+
+  /** Size of a batch in bytes. */
+  const size_t m_batch_size;
+
+  /** Batches to queue before the merge builds one itself. */
+  const size_t m_max_queued;
+
+  /** Protects the members below. */
+  std::mutex m_mutex;
+
+  /** Merged batches waiting to be built. */
+  std::deque<Key_sort_buffer *, ut::allocator<Key_sort_buffer *>> m_queue{};
+
+  /** Number of batches that are merged but not built. */
+  size_t m_n_pending{};
+
+  /** Whether the merge has ended. */
+  bool m_merged{};
+
+  /** Leaf pages of the built batches. */
+  Btree_load::Leaf_ranges m_ranges{};
+};
+
+dberr_t Builder::add_files(Merge_cursor &cursor, uint64_t &n_rows) noexcept {
   const auto io_buffer_size = m_ctx.load_io_buffer_size(m_thread_ctxs.size());
 
-  uint64_t total_rows{};
-  dberr_t err{DB_SUCCESS};
+  n_rows = 0;
 
   for (auto thread_ctx : m_thread_ctxs) {
     if (!thread_ctx->m_file.m_file.is_open()) {
       continue;
     }
 
-    err = cursor.add_file(thread_ctx->m_file, io_buffer_size);
+    const auto err = cursor.add_file(thread_ctx->m_file, io_buffer_size);
 
     if (err != DB_SUCCESS) {
-      set_error(err);
-      return get_error();
+      return err;
     }
 
     ut_a(thread_ctx->m_n_recs == thread_ctx->m_file.m_n_recs);
 
-    total_rows += thread_ctx->m_n_recs;
+    n_rows += thread_ctx->m_n_recs;
+  }
+
+  return DB_SUCCESS;
+}
+
+dberr_t Builder::btree_build() noexcept {
+  ut_a(!is_skip_file_sort());
+
+  if (m_batches != nullptr) {
+    return batch_merge();
+  }
+
+  DDL_DEBUG_SYNC(m_ctx, "ddl_btree_build_interrupt");
+  if (m_local_stage != nullptr) {
+    m_local_stage->begin_phase_insert();
+  }
+
+  /* The key buffers of the scan are freed: a batch takes the size of one,
+  and the queue holds a batch per DDL thread. The last leaf page of each batch
+  is partly filled, so batches smaller than MIN_BATCH_SIZE would leave too
+  many such pages. A clustered index row can hold whole BLOBs, so a batch is
+  not bounded by its size; the clustered index is built with one thread. */
+  const auto batch_size = m_ctx.scan_buffer_size(m_thread_ctxs.size()).first;
+  const size_t min_batch_size =
+      DBUG_EVALUATE_IF("ddl_small_batches", 0, MIN_BATCH_SIZE);
+
+  if (m_ctx.m_max_threads > 1 && !m_index->is_clustered() &&
+      batch_size >= min_batch_size) {
+    m_batches = ut::new_withkey<Batches>(ut::make_psi_memory_key(mem_key_ddl),
+                                         this, batch_size, m_ctx.m_max_threads);
+
+    if (m_batches == nullptr) {
+      set_error(DB_OUT_OF_MEMORY);
+      set_next_state();
+      return get_error();
+    }
+
+    auto err = add_files(m_batches->m_cursor, m_batches->m_n_rows);
+
+    if (err == DB_SUCCESS && m_batches->m_n_rows > 0) {
+      err = m_batches->m_cursor.open();
+    }
+
+    if (err != DB_SUCCESS && err != DB_END_OF_INDEX) {
+      set_error(err);
+    }
+
+    if (err != DB_SUCCESS || m_batches->m_n_rows == 0) {
+      /* An error, or no rows: the root page stays empty. */
+      m_batches->m_merged = true;
+      return batches_finish();
+    }
+
+    return batch_merge();
+  }
+
+  auto observer = m_ctx.m_trx->flush_observer;
+  Dup dup = {m_index, m_ctx.m_table, m_ctx.m_col_map, 0};
+  Merge_cursor cursor(this, &dup, m_local_stage);
+
+  uint64_t total_rows{};
+  dberr_t err = add_files(cursor, total_rows);
+
+  if (err != DB_SUCCESS) {
+    set_error(err);
+    return get_error();
   }
 
   Btree_load btr_load(m_index, m_ctx.m_trx->id, observer);
@@ -2123,6 +2241,239 @@ dberr_t Builder::btree_build() noexcept {
   set_next_state();
 
   if (err == DB_SUCCESS) {
+    m_loader.add_task(Loader::Task{this});
+  }
+
+  return get_error();
+}
+
+dberr_t Builder::batch_merge() noexcept {
+  auto &cursor = m_batches->m_cursor;
+  Key_sort_buffer *batch{};
+  auto err = get_error();
+
+  if (err == DB_SUCCESS && m_ctx.flush_observer()->check_interrupted()) {
+    err = DB_INTERRUPTED;
+  }
+
+  if (err == DB_SUCCESS) {
+    batch = ut::new_withkey<Key_sort_buffer>(
+        ut::make_psi_memory_key(mem_key_ddl), m_index, m_batches->m_batch_size);
+
+    if (batch == nullptr) {
+      err = DB_OUT_OF_MEMORY;
+    }
+  }
+
+  dtuple_t *dtuple{};
+
+  /* Copy rows until the batch is full. The cursor is positioned on a row
+  until next() is called, so the batch takes the row that fills it. */
+  while (err == DB_SUCCESS && (err = cursor.fetch(dtuple)) == DB_SUCCESS) {
+    if (cursor.duplicates_detected()) {
+      err = DB_DUPLICATE_KEY;
+      break;
+    }
+
+    const auto n_fields = dtuple_get_n_fields(dtuple);
+    auto fields = batch->alloc(n_fields);
+    size_t data_size{};
+
+    memcpy(fields, dtuple->fields, n_fields * sizeof(*fields));
+
+    for (size_t i = 0; i < n_fields; ++i) {
+      if (!dfield_is_null(&fields[i])) {
+        data_size += dfield_get_len(&fields[i]);
+      }
+    }
+
+    try {
+      batch->m_dtuples.push_back(fields);
+    } catch (const std::bad_alloc &) {
+      err = DB_OUT_OF_MEMORY;
+      break;
+    }
+
+    batch->deep_copy(n_fields, data_size);
+
+    err = cursor.next();
+
+    if (err == DB_SUCCESS && !batch->will_fit(0)) {
+      /* The batch is full, and there are more rows. */
+      break;
+    }
+  }
+
+  const bool more = err == DB_SUCCESS;
+
+  if (err == DB_END_OF_INDEX) {
+    err = DB_SUCCESS;
+  }
+
+  if (err != DB_SUCCESS) {
+    set_error(err);
+  }
+
+  if (batch != nullptr && batch->empty()) {
+    ut::delete_(batch);
+    batch = nullptr;
+  }
+
+  /* A counted batch is built, by a batch_build() task when it is queued or
+  here when the queue is full, and batch_load() counts it as built. */
+  bool counted{};
+  bool queued{};
+  bool finished{};
+
+  {
+    std::lock_guard<std::mutex> guard(m_batches->m_mutex);
+
+    if (batch != nullptr && get_error() == DB_SUCCESS) {
+      ++m_batches->m_n_pending;
+      counted = true;
+
+      if (m_batches->m_queue.size() < m_batches->m_max_queued) {
+        try {
+          m_batches->m_queue.push_back(batch);
+          queued = true;
+        } catch (const std::bad_alloc &) {
+          /* Build it here. */
+        }
+      }
+    }
+
+    if (!more || get_error() != DB_SUCCESS) {
+      m_batches->m_merged = true;
+      finished = m_batches->m_n_pending == 0;
+    }
+  }
+
+  if (queued) {
+    /* Any thread_id selects batch_build(), see Loader::Task::operator(). */
+    m_loader.add_task(Loader::Task{this, 0});
+  } else if (counted) {
+    /* It finishes the batches if this is the last one. */
+    static_cast<void>(batch_load(batch));
+  } else if (batch != nullptr) {
+    ut::delete_(batch);
+  }
+
+  if (finished) {
+    return batches_finish();
+  }
+
+  if (more && get_error() == DB_SUCCESS) {
+    m_loader.add_task(Loader::Task{this});
+  }
+
+  return get_error();
+}
+
+dberr_t Builder::batch_build() noexcept {
+  Key_sort_buffer *batch{};
+
+  {
+    std::lock_guard<std::mutex> guard(m_batches->m_mutex);
+
+    /* batch_merge() queues one task per queued batch. */
+    ut_ad(!m_batches->m_queue.empty());
+
+    if (!m_batches->m_queue.empty()) {
+      batch = m_batches->m_queue.front();
+      m_batches->m_queue.pop_front();
+    }
+  }
+
+  if (batch == nullptr) {
+    set_error(DB_ERROR);
+    return get_error();
+  }
+
+  return batch_load(batch);
+}
+
+dberr_t Builder::batch_load(Key_sort_buffer *batch) noexcept {
+  auto err = get_error();
+  Btree_load::Leaf_range range{FIL_NULL, FIL_NULL};
+
+  if (err == DB_SUCCESS) {
+    Btree_load btr_load(m_index, m_ctx.m_trx->id, m_ctx.flush_observer(), true);
+    Key_sort_buffer_cursor cursor(this, batch);
+
+    err = cursor.open();
+
+    if (err == DB_SUCCESS) {
+      btr_load.latch();
+
+      err = btr_load.build(cursor);
+
+      if (err == DB_SUCCESS) {
+        err = cursor.get_err();
+      }
+    }
+
+    DBUG_EXECUTE_IF("ddl_batch_load_fail", {
+      if (err == DB_SUCCESS) {
+        err = DB_OUT_OF_FILE_SPACE;
+      }
+    });
+
+    err = btr_load.finish(err);
+
+    if (err == DB_SUCCESS) {
+      range = btr_load.get_leaf_range();
+    }
+  }
+
+  ut::delete_(batch);
+
+  if (err != DB_SUCCESS) {
+    set_error(err);
+  }
+
+  bool finished{};
+
+  {
+    std::lock_guard<std::mutex> guard(m_batches->m_mutex);
+
+    if (range.first != FIL_NULL) {
+      try {
+        m_batches->m_ranges.push_back(range);
+      } catch (const std::bad_alloc &) {
+        set_error(DB_OUT_OF_MEMORY);
+      }
+    }
+
+    ut_ad(m_batches->m_n_pending > 0);
+    --m_batches->m_n_pending;
+
+    finished = m_batches->m_merged && m_batches->m_n_pending == 0;
+  }
+
+  return finished ? batches_finish() : get_error();
+}
+
+dberr_t Builder::batches_finish() noexcept {
+  ut_ad(m_batches->m_merged && m_batches->m_n_pending == 0);
+  ut_ad(get_error() != DB_SUCCESS ||
+        m_batches->m_n_rows == m_batches->m_cursor.get_n_rows());
+
+  if (get_error() == DB_SUCCESS) {
+    Btree_load btr_load(m_index, m_ctx.m_trx->id, m_ctx.flush_observer());
+
+    const auto err = btr_load.build_from_leaves(m_batches->m_ranges);
+
+    if (err != DB_SUCCESS) {
+      set_error(err);
+    }
+  }
+
+  ut::delete_(m_batches);
+  m_batches = nullptr;
+
+  set_next_state();
+
+  if (get_error() == DB_SUCCESS) {
     m_loader.add_task(Loader::Task{this});
   }
 
@@ -2463,7 +2814,12 @@ dberr_t Loader::Task::operator()() noexcept {
       break;
 
     case Builder::State::BTREE_BUILD:
-      err = m_builder->btree_build();
+      /* A task with a thread_id builds a batch that btree_build() merged. */
+      if (m_thread_id == std::numeric_limits<size_t>::max()) {
+        err = m_builder->btree_build();
+      } else {
+        err = m_builder->batch_build();
+      }
       break;
 
     case Builder::State::FTS_SORT_AND_BUILD:

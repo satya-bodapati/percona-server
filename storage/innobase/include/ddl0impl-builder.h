@@ -41,6 +41,7 @@ namespace ddl {
 
 // Forward declaration.
 struct Copy_ctx;
+struct Merge_cursor;
 struct File_cursor;
 class RTree_inserter;
 
@@ -214,9 +215,16 @@ struct Builder {
   @return DB_SUCCESS or error code. */
   [[nodiscard]] dberr_t merge_sort(size_t thread_id) noexcept;
 
-  /** Load the sorted data into the B+Tree.
+  /** Load the sorted data into the B+Tree. For a secondary index with more
+  than one DDL thread and batches of at least MIN_BATCH_SIZE, this merges the
+  sorted files into batches of consecutive rows, see Batches, and each call
+  after the first merges the next batch.
   @return DB_SUCESS or error code. */
   [[nodiscard]] dberr_t btree_build() noexcept;
+
+  /** Build the leaf pages of a batch that btree_build() merged.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t batch_build() noexcept;
 
   /** Close temporary files, Flush all dirty pages, apply the row log
   and write the redo log record.
@@ -379,6 +387,28 @@ struct Builder {
   [[nodiscard]] dberr_t bulk_add_row(Cursor &cursor, Row &row, size_t thread_id,
                                      Latch_release &&latch_release) noexcept;
 
+  /** Add the sorted files of the scan threads to a merge cursor.
+  @param[in,out] cursor         Merge cursor.
+  @param[out] n_rows            Number of rows in the files.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t add_files(Merge_cursor &cursor,
+                                  uint64_t &n_rows) noexcept;
+
+  /** Merge the next batch of rows, and queue it or build it.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t batch_merge() noexcept;
+
+  /** Build the leaf pages of a batch and note its leaf range. The call that
+  finishes the last batch after the merge ends links the leaf ranges.
+  @param[in] batch              Merged rows, freed here.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t batch_load(Key_sort_buffer *batch) noexcept;
+
+  /** Link the leaf ranges of the batches, free the batches and move to the
+  next state.
+  @return DB_SUCCESS or error code. */
+  [[nodiscard]] dberr_t batches_finish() noexcept;
+
   /** Insert the rows in a thread's key buffer into the leaf pages of its
   scan range.
   @param[in] thread_id          ID of the scan thread.
@@ -520,6 +550,14 @@ struct Builder {
   /** Cluster index bulk load instance to use, direct insert without
   a file sort. */
   Btree_load *m_btr_load{};
+
+  /** Merge of the sorted files into batches, while btree_build() builds the
+  index with more than one DDL thread. */
+  struct Batches;
+  Batches *m_batches{};
+
+  /** Smallest batch, in bytes of the key buffer, see btree_build(). */
+  static constexpr size_t MIN_BATCH_SIZE = 4 * 1024 * 1024;
 
   /** Stage per builder. */
   Alter_stage *m_local_stage{};

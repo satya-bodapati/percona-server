@@ -1,0 +1,182 @@
+SET GLOBAL DEBUG = '+d,ddl_small_batches';
+SET SESSION innodb_ddl_threads = 4;
+SET SESSION innodb_parallel_read_threads = 4;
+SET SESSION innodb_ddl_buffer_size = 65536;
+SET SESSION cte_max_recursion_depth = 100000;
+CREATE TABLE t1 (
+id INT NOT NULL PRIMARY KEY,
+a INT,
+b VARCHAR(200),
+c INT,
+v INT AS (a + c) VIRTUAL,
+j JSON
+) ENGINE=InnoDB;
+INSERT INTO t1 (id, a, b, c, j)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40000)
+SELECT n, n % 1000, REPEAT(CHAR(97 + n % 26), n % 150), IF(n % 7 = 0, NULL, n),
+JSON_ARRAY(n % 50, n % 51)
+FROM seq;
+#
+# ADD INDEX: a prefix and a descending column, a unique index with many
+# NULL keys and a virtual column. A multi-valued index adds a hidden
+# virtual column, which takes an ALTER TABLE of its own.
+#
+ALTER TABLE t1 ADD INDEX ka (a), ADD INDEX kb (b(100), a DESC),
+ADD UNIQUE INDEX kc (c), ADD INDEX kv (v), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 ADD INDEX kj ((CAST(j->'$' AS UNSIGNED ARRAY))), ALGORITHM=INPLACE;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT (SELECT COUNT(*) FROM t1 FORCE INDEX (ka) WHERE a >= 0) AS ka,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b >= '') AS kb,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c IS NULL OR c > 0) AS kc,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kv) WHERE v IS NULL OR v >= 0) AS kv,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kj) WHERE 7 MEMBER OF (j->'$')) AS kj,
+(SELECT COUNT(*) FROM t1 WHERE 7 MEMBER OF (j->'$')) AS j7;
+ka	kb	kc	kv	kj	j7
+40000	40000	40000	40000	1569	1569
+Parallel builds of ka: 1
+Parallel builds of kb: 1
+Parallel builds of kc: 1
+Parallel builds of kv: 1
+Parallel builds of kj: 1
+# A duplicate key of a unique index fails the build.
+ALTER TABLE t1 DROP INDEX kc;
+INSERT INTO t1 (id, a, b, c, j) VALUES (40001, 1, 'dup', 39000, '[1]');
+ALTER TABLE t1 ADD UNIQUE INDEX kc (c), ALGORITHM=INPLACE;
+ERROR 23000: Duplicate entry '39000' for key 't1.kc'
+DELETE FROM t1 WHERE id = 40001;
+ALTER TABLE t1 ADD UNIQUE INDEX kc (c), ALGORITHM=INPLACE;
+Parallel builds of kc: 2
+# A batch fails, as on a full disk: the table is unchanged.
+# The DDL threads take the global debug settings.
+SET GLOBAL DEBUG = '+d,ddl_batch_load_fail';
+ALTER TABLE t1 ADD INDEX kd (b, a), ALGORITHM=INPLACE;
+ERROR HY000: The table 't1' is full
+SET GLOBAL DEBUG = '-d,ddl_batch_load_fail';
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` varchar(200) DEFAULT NULL,
+  `c` int DEFAULT NULL,
+  `v` int GENERATED ALWAYS AS ((`a` + `c`)) VIRTUAL,
+  `j` json DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `kc` (`c`),
+  KEY `ka` (`a`),
+  KEY `kb` (`b`(100),`a` DESC),
+  KEY `kv` (`v`),
+  KEY `kj` ((cast(json_extract(`j`,_utf8mb4'$') as unsigned array)))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+#
+# Online ADD INDEX with concurrent DML. t2 gets the same DML.
+#
+CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, a INT, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t2 SELECT id, a, b FROM t1;
+SET DEBUG_SYNC = 'ddl_btree_build_interrupt SIGNAL building WAIT_FOR dml_done';
+ALTER TABLE t1 ADD INDEX kab (a, b(100)), ALGORITHM=INPLACE, LOCK=NONE;
+SET DEBUG_SYNC = 'now WAIT_FOR building';
+DELETE FROM t1 WHERE id BETWEEN 1000 AND 1999;
+DELETE FROM t2 WHERE id BETWEEN 1000 AND 1999;
+UPDATE t1 SET a = a + 1, b = CONCAT(b, 'u') WHERE id % 100 = 0;
+UPDATE t2 SET a = a + 1, b = CONCAT(b, 'u') WHERE id % 100 = 0;
+INSERT INTO t1 (id, a, b, c, j) VALUES (50000, 5, 'new', 50000, '[5]');
+INSERT INTO t2 VALUES (50000, 5, 'new');
+SET DEBUG_SYNC = 'now SIGNAL dml_done';
+SET DEBUG_SYNC = 'RESET';
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t1 FORCE INDEX (kab);
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, a, b)))
+39001	3657879188
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t2;
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, a, b)))
+39001	3657879188
+Parallel builds of kab: 1
+DROP TABLE t2;
+#
+# OPTIMIZE TABLE builds the secondary indexes in batches. The table has
+# indexed virtual columns, so the scan, and the clustered index, use one
+# thread.
+#
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT (SELECT COUNT(*) FROM t1 FORCE INDEX (ka) WHERE a >= 0) AS ka,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b >= '') AS kb,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c IS NULL OR c > 0) AS kc,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kv) WHERE v IS NULL OR v >= 0) AS kv,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kj) WHERE 7 MEMBER OF (j->'$')) AS kj,
+(SELECT COUNT(*) FROM t1 WHERE 7 MEMBER OF (j->'$')) AS j7;
+ka	kb	kc	kv	kj	j7
+39001	39001	39001	39001	1529	1529
+Parallel builds of PRIMARY: 0
+Parallel builds of kb: 2
+# COMPRESSED and REDUNDANT.
+ALTER TABLE t1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8, ALGORITHM=INPLACE;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT (SELECT COUNT(*) FROM t1 FORCE INDEX (ka) WHERE a >= 0) AS ka,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b >= '') AS kb,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c IS NULL OR c > 0) AS kc,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kv) WHERE v IS NULL OR v >= 0) AS kv,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kj) WHERE 7 MEMBER OF (j->'$')) AS kj,
+(SELECT COUNT(*) FROM t1 WHERE 7 MEMBER OF (j->'$')) AS j7;
+ka	kb	kc	kv	kj	j7
+39001	39001	39001	39001	1529	1529
+ALTER TABLE t1 ROW_FORMAT=REDUNDANT, KEY_BLOCK_SIZE=0, ALGORITHM=INPLACE;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT (SELECT COUNT(*) FROM t1 FORCE INDEX (ka) WHERE a >= 0) AS ka,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b >= '') AS kb,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kc) WHERE c IS NULL OR c > 0) AS kc,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kv) WHERE v IS NULL OR v >= 0) AS kv,
+(SELECT COUNT(*) FROM t1 FORCE INDEX (kj) WHERE 7 MEMBER OF (j->'$')) AS kj,
+(SELECT COUNT(*) FROM t1 WHERE 7 MEMBER OF (j->'$')) AS j7;
+ka	kb	kc	kv	kj	j7
+39001	39001	39001	39001	1529	1529
+Parallel builds of kb: 4
+# Each compressed leaf page splits, also the last leaf page of a batch.
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT, b VARCHAR(200))
+ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
+INSERT INTO t3 SELECT id, a, b FROM t1 WHERE id <= 3000;
+SET GLOBAL DEBUG = '+d,btr_load_compress_fail';
+ALTER TABLE t3 ADD INDEX k3 (b, a), ALGORITHM=INPLACE;
+SET GLOBAL DEBUG = '-d,btr_load_compress_fail';
+CHECK TABLE t3;
+Table	Op	Msg_type	Msg_text
+test.t3	check	status	OK
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t3 FORCE INDEX (k3);
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, a, b)))
+2000	3863209731
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t3;
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, a, b)))
+2000	3863209731
+Parallel builds of k3: 1
+DROP TABLE t3;
+#
+# One DDL thread builds the index without batches.
+#
+SET SESSION innodb_ddl_threads = 1;
+ALTER TABLE t1 ADD INDEX ke (b(100), c), ALGORITHM=INPLACE;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT COUNT(*) FROM t1 FORCE INDEX (ke) WHERE b >= '';
+COUNT(*)
+39001
+Parallel builds of ke: 0
+DROP TABLE t1;
+SET GLOBAL DEBUG = '-d,ddl_small_batches';
