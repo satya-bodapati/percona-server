@@ -153,6 +153,45 @@ SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, a, b))) FROM t3;
 DROP TABLE t3;
 
 --echo #
+--echo # A merge pass merges more than two sorted runs of a file, and the last
+--echo # pass merges the runs that are left. One scan thread and a 384 KiB DDL
+--echo # buffer make about ten runs of the unique index, merged four at a time,
+--echo # and the duplicate is found across them.
+--echo #
+SET SESSION innodb_parallel_read_threads = 1;
+SET SESSION innodb_ddl_buffer_size = 393216;
+CREATE TABLE t4 (id INT PRIMARY KEY, c INT, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t4 SELECT id, IFNULL(c, -id), b FROM t1;
+INSERT INTO t4 SELECT 60000, c, b FROM t4 WHERE id = 39000;
+--error ER_DUP_ENTRY
+ALTER TABLE t4 ADD UNIQUE INDEX kcb (c, b), ALGORITHM=INPLACE;
+DELETE FROM t4 WHERE id = 60000;
+--let ARP_RESET= 1
+--source suite/innodb/include/alter_rebuild_parallel_count.inc
+--let ARP_RESET=
+ALTER TABLE t4 ADD UNIQUE INDEX kcb (c, b), ALGORITHM=INPLACE;
+CHECK TABLE t4;
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, c, b))) FROM t4 FORCE INDEX (kcb);
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, c, b))) FROM t4;
+--perl
+use strict;
+my $start_file = "$ENV{'MYSQLTEST_VARDIR'}/tmp/alter_rebuild_parallel.start";
+open(my $in, '<', $start_file) or die "Cannot open $start_file: $!";
+my $start = <$in>;
+close($in);
+chomp($start);
+open(my $fh, '<', $ENV{'SEARCH_FILE'}) or die "Cannot open log: $!";
+my @lines = <$fh>;
+close($fh);
+my @passes = grep { /Merge sort pass completed/ } @lines[$start .. $#lines];
+my $wide = grep { /n_way: ([3-9]|[1-9][0-9]+) / } @passes;
+print "Merge passes: " . scalar(@passes) . ", of more than two runs: $wide\n";
+EOF
+DROP TABLE t4;
+SET SESSION innodb_parallel_read_threads = 4;
+SET SESSION innodb_ddl_buffer_size = 65536;
+
+--echo #
 --echo # One DDL thread builds the index without batches.
 --echo #
 SET SESSION innodb_ddl_threads = 1;

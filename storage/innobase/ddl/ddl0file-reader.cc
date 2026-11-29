@@ -37,23 +37,6 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 namespace ddl {
 
-[[nodiscard]] inline static auto get_read_len_max(
-    const Write_offsets &offsets) noexcept {
-  ut_a(!offsets.empty());
-
-  os_offset_t len_max = 0;
-  os_offset_t prev = 0;
-
-  for (const auto offset : offsets) {
-    auto len = offset - prev;
-    if (len > len_max) len_max = len;
-
-    prev = offset;
-  }
-
-  return len_max;
-}
-
 dberr_t File_reader::prepare() noexcept {
   ut_a(m_ptr == nullptr);
   ut_a(m_mrec == nullptr);

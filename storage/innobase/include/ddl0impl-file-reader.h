@@ -43,6 +43,25 @@ struct File_cursor;
 offset of the chunk and, second element represents the length of the chunk. */
 using Range = std::pair<os_offset_t, os_offset_t>;
 
+/** @return the length of the longest write to a file.
+@param[in] offsets              Offsets where the writes to the file ended. */
+[[nodiscard]] inline os_offset_t get_read_len_max(
+    const Write_offsets &offsets) noexcept {
+  ut_a(!offsets.empty());
+
+  os_offset_t len_max = 0;
+  os_offset_t prev = 0;
+
+  for (const auto offset : offsets) {
+    auto len = offset - prev;
+    if (len > len_max) len_max = len;
+
+    prev = offset;
+  }
+
+  return len_max;
+}
+
 /** Read rows from the temporary file. Rows could be read in the from of chunks
 or ranges. */
 struct File_reader : private ut::Non_copyable {
@@ -166,7 +185,8 @@ struct File_reader : private ut::Non_copyable {
   /** Space id used to encrypt the file */
   space_id_t m_space_id{};
 
-  Write_offsets m_write_offsets;
+  /** Offsets where the writes to the file ended, owned by the file. */
+  const Write_offsets &m_write_offsets;
 
   /** Number of rows read from the file. */
   uint64_t m_n_rows_read{};

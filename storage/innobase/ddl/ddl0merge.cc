@@ -29,8 +29,11 @@ this program; if not, write to the Free Software Foundation, Inc.,
  DDL merge sort implementation.
 Created 2020-11-01 by Sunny Bains. */
 
+#include <algorithm>
+
 #include "ddl0impl-buffer.h"
 #include "ddl0impl-builder.h"
+#include "ddl0impl-file-reader.h"
 #include "ddl0impl-merge.h"
 #include "trx0trx.h"
 #include "ut0stage.h"
@@ -219,8 +222,7 @@ dberr_t Merge_file_sort::Cursor::next() noexcept { return m_cursor.next(); }
 
 dberr_t Merge_file_sort::Cursor::seek(const Ranges &ranges) noexcept {
   auto file_readers = m_cursor.file_readers();
-  ut_a(file_readers.size() == N_WAY_MERGE);
-  ut_a(ranges.size() == N_WAY_MERGE + 1);
+  ut_a(file_readers.size() + 1 == ranges.size());
 
   dberr_t err{DB_ERROR_UNSET};
   bool can_seek = false;
@@ -394,8 +396,8 @@ dberr_t Merge_file_sort::Output_file::flush() noexcept {
 
 Merge_file_sort::Ranges Merge_file_sort::next_ranges(
     Merge_offsets &offsets) noexcept {
-  Ranges ranges(N_WAY_MERGE + 1, m_merge_ctx->m_file->m_size);
-  for (size_t i = 0; i < N_WAY_MERGE; i++) {
+  Ranges ranges(m_n_way + 1, m_merge_ctx->m_file->m_size);
+  for (size_t i = 0; i < m_n_way; i++) {
     if (!offsets.empty()) {
       ranges[i] = offsets.front();
       offsets.pop_front();
@@ -481,8 +483,42 @@ dberr_t Merge_file_sort::sort(Builder *builder,
 
   auto &ctx = builder->ctx();
   auto file = m_merge_ctx->m_file;
-  const auto n_buffers = (m_merge_ctx->m_n_threads * N_WAY_MERGE) + 1;
-  const auto io_buffer_size = ctx.merge_io_buffer_size(n_buffers);
+
+  /* The merge tasks of the index, one per scan thread, share the DDL buffer.
+  Each pass merges as many record lists as get a read buffer of at least
+  MIN_MERGE_READ_SIZE besides the auxiliary buffer of their File_reader, so
+  that a larger table takes more passes but no more memory. With encrypted
+  files, File_reader::prepare() enlarges the read buffer to the longest write
+  and adds a buffer of that size for decryption. */
+  constexpr size_t AUX_SIZE = UNIV_PAGE_SIZE_MAX / 2;
+  const auto n_threads = m_merge_ctx->m_n_threads;
+  const size_t n_copies = log_tmp_is_encrypted() ? 2 : 1;
+  auto read_size = MIN_MERGE_READ_SIZE;
+
+  if (log_tmp_is_encrypted()) {
+    read_size =
+        std::max(read_size, size_t(get_read_len_max(file->m_write_offsets)));
+  }
+
+  const auto max_n_way =
+      ctx.m_max_buffer_size / (n_threads * (n_copies * read_size + AUX_SIZE));
+
+  m_n_way = std::max(MIN_N_WAY_MERGE, std::min(max_n_way, offsets.size()));
+
+  size_t io_buffer_size;
+
+  if (m_n_way > MIN_N_WAY_MERGE) {
+    /* The readers and the output file share what the auxiliary buffers leave
+    of the share of the DDL buffer. */
+    const auto share = ctx.m_max_buffer_size / n_threads - m_n_way * AUX_SIZE;
+    const auto io_size =
+        ut_uint64_align_down(share / (n_copies * (m_n_way + 1)), IO_BLOCK_SIZE);
+
+    io_buffer_size =
+        std::max({size_t(srv_page_size), 2 * IO_BLOCK_SIZE, size_t(io_size)});
+  } else {
+    io_buffer_size = ctx.merge_io_buffer_size((n_threads * m_n_way) + 1);
+  }
 
   ut::unique_ptr_aligned<byte[]> aligned_buffer =
       ut::make_unique_aligned<byte[]>(ut::make_psi_memory_key(mem_key_ddl),
@@ -519,6 +555,11 @@ dberr_t Merge_file_sort::sort(Builder *builder,
 
   /* Merge until there is a single list of rows in the file. */
   while (offsets.size() > 1) {
+    /* A pass merges at most the record lists that are left, so that its first
+    m_n_way ranges are not empty: Cursor::prepare() opens a File_reader on
+    each, and File_reader needs a non-empty range. */
+    m_n_way = std::max(MIN_N_WAY_MERGE, std::min(m_n_way, offsets.size()));
+
     Output_file output_file(ctx, tmpfd, io_buffer,
                             {aligned_buffer_crypt.get(), io_buffer_size});
     Cursor cursor{builder, file, m_merge_ctx->m_dup, m_merge_ctx->m_stage};
@@ -535,6 +576,7 @@ dberr_t Merge_file_sort::sort(Builder *builder,
     ib::info() << " Merge sort pass completed. Input file: "
                << file->m_file.get() << " Output file: " << tmpfd.get()
                << " New offsets: " << m_next_offsets.size()
+               << " n_way: " << m_n_way
                << " thread_id: " << std::this_thread::get_id();
 #endif /* UNIV_DEBUG */
 

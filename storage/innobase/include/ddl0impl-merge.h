@@ -47,9 +47,11 @@ struct Merge_file_sort {
   struct Cursor;
   struct Output_file;
 
-  /** The design is generalized as an N way merge, however we stick
-  with 2 for now. */
-  static constexpr size_t N_WAY_MERGE = 2;
+  /** Smallest number of record lists that a pass merges. */
+  static constexpr size_t MIN_N_WAY_MERGE = 2;
+
+  /** Smallest read buffer for each record list that a pass merges. */
+  static constexpr size_t MIN_MERGE_READ_SIZE = 64 * 1024;
 
   /** Context to use for merging the files/runs. */
   struct Context {
@@ -116,6 +118,9 @@ struct Merge_file_sort {
 
   /** Page numbers to merge for the next pass. */
   Merge_offsets m_next_offsets{};
+
+  /** Number of record lists that a pass merges into one, see sort(). */
+  size_t m_n_way{MIN_N_WAY_MERGE};
 
   /** Number of rows in the sorted file. */
   uint64_t m_n_rows{};

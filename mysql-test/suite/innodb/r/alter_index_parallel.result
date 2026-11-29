@@ -167,6 +167,34 @@ COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, a, b)))
 Parallel builds of k3: 1
 DROP TABLE t3;
 #
+# A merge pass merges more than two sorted runs of a file, and the last
+# pass merges the runs that are left. One scan thread and a 384 KiB DDL
+# buffer make about ten runs of the unique index, merged four at a time,
+# and the duplicate is found across them.
+#
+SET SESSION innodb_parallel_read_threads = 1;
+SET SESSION innodb_ddl_buffer_size = 393216;
+CREATE TABLE t4 (id INT PRIMARY KEY, c INT, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t4 SELECT id, IFNULL(c, -id), b FROM t1;
+INSERT INTO t4 SELECT 60000, c, b FROM t4 WHERE id = 39000;
+ALTER TABLE t4 ADD UNIQUE INDEX kcb (c, b), ALGORITHM=INPLACE;
+ERROR 23000: Duplicate entry '39000-u' for key 't4.kcb'
+DELETE FROM t4 WHERE id = 60000;
+ALTER TABLE t4 ADD UNIQUE INDEX kcb (c, b), ALGORITHM=INPLACE;
+CHECK TABLE t4;
+Table	Op	Msg_type	Msg_text
+test.t4	check	status	OK
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, c, b))) FROM t4 FORCE INDEX (kcb);
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, c, b)))
+39001	2588561904
+SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS('#', id, c, b))) FROM t4;
+COUNT(*)	BIT_XOR(CRC32(CONCAT_WS('#', id, c, b)))
+39001	2588561904
+Merge passes: 3, of more than two runs: 2
+DROP TABLE t4;
+SET SESSION innodb_parallel_read_threads = 4;
+SET SESSION innodb_ddl_buffer_size = 65536;
+#
 # One DDL thread builds the index without batches.
 #
 SET SESSION innodb_ddl_threads = 1;
