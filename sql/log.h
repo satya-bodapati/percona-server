@@ -462,7 +462,11 @@ bool is_valid_log_name(const char *name, size_t len);
   version if it exists) to the slow query log.
   As a side-effect, a digest of suppressed statements may be written.
 
-  @param thd          thread handle
+  @param thd              thread handle
+  @param sp_sql_command   command type of the statement when thd->lex is not
+                          its LEX: a stored procedure statement, or a
+                          prepared statement run by COM_STMT_EXECUTE.
+                          -1 otherwise.
 
   @retval
     true              statement needs to be logged
@@ -490,8 +494,9 @@ void log_slow_do(THD *thd);
   statement.
 
   @param thd                 thread handle
+  @param sp_sql_command      see log_slow_applicable()
 */
-void log_slow_statement(THD *thd);
+void log_slow_statement(THD *thd, int sp_sql_command = -1);
 
 /**
   @class Log_throttle
