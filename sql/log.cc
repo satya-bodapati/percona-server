@@ -1994,6 +1994,19 @@ static void copy_global_to_session(THD *thd, ulong flag, const Val *val) {
     *(Val *)((char *)&thd->variables + offset) = *val;
 }
 
+bool log_slow_reports_tmp_table_sizes(const THD *thd) {
+  /* Only the slow query log file has the sizes. */
+  if (!opt_slow_log || !(log_output_options & LOG_FILE)) return false;
+
+  /* log_slow_applicable() copies the global value over the session one. */
+  ulonglong verbosity = thd->variables.log_slow_verbosity;
+  if (opt_slow_query_log_use_global_control &
+      (1ULL << SLOG_UG_LOG_SLOW_VERBOSITY))
+    verbosity = global_system_variables.log_slow_verbosity;
+
+  return (verbosity & (1ULL << SLOG_V_QUERY_PLAN)) != 0;
+}
+
 bool log_slow_applicable(THD *thd, int sp_sql_command) {
   DBUG_TRACE;
 

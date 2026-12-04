@@ -64,6 +64,7 @@
 #include "sql/item_func.h"  // Item_func
 #include "sql/item_sum.h"   // Item_sum
 #include "sql/key.h"
+#include "sql/log.h"  // log_slow_reports_tmp_table_sizes
 #include "sql/mem_root_allocator.h"
 #include "sql/mem_root_array.h"     // Mem_root_array
 #include "sql/mysqld.h"             // heap_hton
@@ -2479,6 +2480,8 @@ static void account_tmp_table_size(TABLE *table) {
   THD *const thd = table->in_use;
 
   if (thd == nullptr || table->file == nullptr) return;
+
+  if (!log_slow_reports_tmp_table_sizes(thd)) return;
 
   const ulonglong bytes = table->file->tmp_table_bytes_high_water();
 
