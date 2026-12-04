@@ -1949,6 +1949,14 @@ class THD : public MDL_context_owner,
   /*** Following methods used in slow_extended.patch ***/
   void clear_slow_extended() noexcept;
 
+  /**
+    Reset the counters that only the slow query log reads.
+
+    Unlike clear_slow_extended() this keeps the sent and examined row counts,
+    which SHOW PROCESSLIST, performance schema and the audit log also read.
+  */
+  void clear_slow_log_counters() noexcept;
+
  private:
   void reset_sub_statement_state_slow_extended(
       Sub_statement_state *backup) noexcept;

@@ -1,0 +1,43 @@
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1, 4), (2, 3), (3, 2), (1, 1);
+CREATE PROCEDURE p1()
+BEGIN
+SELECT a, COUNT(*) FROM t1 GROUP BY a ORDER BY NULL;
+SELECT a FROM t1 UNION SELECT b FROM t1;
+SELECT a FROM t1 ORDER BY b;
+SELECT COUNT(*) FROM t1 WHERE a = 3;
+END|
+SET SESSION min_examined_row_limit = 0;
+SET SESSION long_query_time = 0;
+SET SESSION log_slow_verbosity = 'microtime,query_plan';
+SET @saved_log_slow_sp_statements = @@GLOBAL.log_slow_sp_statements;
+#
+# log_slow_sp_statements=ON: one entry per statement
+#
+SET GLOBAL log_slow_sp_statements = ON;
+[log_start.inc] percona.slow_extended.sp_counters_on
+CALL p1();
+[log_stop.inc] percona.slow_extended.sp_counters_on
+SELECT a, COUNT(*) FROM t1 GROUP BY a ORDER BY NULL;
+    Tmp_tables: 1  Tmp_disk_tables: 0  Tmp_table_sizes: non-zero  Tmp_table: Yes  Filesort: No
+SELECT a FROM t1 UNION SELECT b FROM t1;
+    Tmp_tables: 1  Tmp_disk_tables: 0  Tmp_table_sizes: non-zero  Tmp_table: Yes  Filesort: No
+SELECT a FROM t1 ORDER BY b;
+    Tmp_tables: 0  Tmp_disk_tables: 0  Tmp_table_sizes: zero  Tmp_table: No  Filesort: Yes
+SELECT COUNT(*) FROM t1 WHERE a = 3;
+    Tmp_tables: 0  Tmp_disk_tables: 0  Tmp_table_sizes: zero  Tmp_table: No  Filesort: No
+#
+# log_slow_sp_statements=OFF: one entry for the whole CALL
+#
+SET GLOBAL log_slow_sp_statements = OFF;
+[log_start.inc] percona.slow_extended.sp_counters_off
+CALL p1();
+[log_stop.inc] percona.slow_extended.sp_counters_off
+CALL p1();
+    Tmp_tables: 2  Tmp_disk_tables: 0  Tmp_table_sizes: non-zero  Tmp_table: Yes  Filesort: Yes
+SET GLOBAL log_slow_sp_statements = @saved_log_slow_sp_statements;
+SET SESSION min_examined_row_limit = default;
+SET SESSION long_query_time = default;
+SET SESSION log_slow_verbosity = default;
+DROP PROCEDURE p1;
+DROP TABLE t1;

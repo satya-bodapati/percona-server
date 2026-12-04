@@ -959,6 +959,15 @@ bool sp_instr_stmt::execute(THD *thd, uint *nextp) {
   }
 
   /*
+    With log_slow_sp_statements=ON this statement gets a slow log entry of its
+    own and the CALL gets none, so the entry must describe this statement
+    only.  Statements of a stored function or trigger are never logged, and
+    their counters belong to the calling statement.
+  */
+  if (opt_log_slow_sp_statements == 1 && !thd->in_sub_stmt)
+    thd->clear_slow_log_counters();
+
+  /*
     If we can't set thd->query_string at all, we give up on this statement.
   */
   if (alloc_query(thd, m_query.str, m_query.length)) return true;
