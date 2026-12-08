@@ -1765,7 +1765,38 @@ void Arch_Page_Sys::track_page(buf_page_t *bpage, lsn_t track_lsn,
         break;
       }
 
-      /* Current block is full. Move to next block. */
+      /* The current block is full. It stays active until the buffer of the
+      next block is free, so that the write position always names the block
+      in its buffer, also while this thread waits without the mutex. */
+      Arch_Page_Pos next_pos = m_write_pos;
+      next_pos.set_next();
+
+      Arch_Block *next_blk = m_data.get_block(&next_pos, ARCH_DATA_BLOCK);
+
+      if (next_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH) {
+        DBUG_EXECUTE_IF("page_archiver_signal_writer_waits", {
+          if (opt_debug_sync_timeout > 0 && current_thd != nullptr) {
+            const char act[] = "now SIGNAL page_archiver_writer_waits";
+            assert(!debug_sync_set_action(current_thd, STRING_WITH_LEN(act)));
+          }
+        });
+
+        /* Wait until the archiver writes the block in the next buffer. Other
+        writers can reuse the buffer once it is written, so the wait also
+        ends when the buffer holds another block. The wait releases the
+        operation mutex, so read the state again after it. */
+        const auto blk_num = next_blk->get_number();
+
+        auto cbk = [next_blk, blk_num] {
+          return next_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH &&
+                 next_blk->get_number() == blk_num;
+        };
+
+        count = wait_flush_archiver(cbk) ? 0 : 2;
+        continue;
+      }
+
+      /* Move to the next block. */
       cur_blk->end_write();
 
       m_write_pos.set_next();
@@ -1802,13 +1833,6 @@ void Arch_Page_Sys::track_page(buf_page_t *bpage, lsn_t track_lsn,
       bool success;
 
       ut_a(cur_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH);
-
-      DBUG_EXECUTE_IF("page_archiver_signal_writer_waits", {
-        if (opt_debug_sync_timeout > 0 && current_thd != nullptr) {
-          const char act[] = "now SIGNAL page_archiver_writer_waits";
-          assert(!debug_sync_set_action(current_thd, STRING_WITH_LEN(act)));
-        }
-      });
 
       /* Wait until the archiver writes the block. */
       auto cbk = [cur_blk] {
