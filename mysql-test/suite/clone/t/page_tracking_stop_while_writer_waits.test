@@ -1,0 +1,92 @@
+# A clone stops page tracking while a page writer waits for a free block.
+#
+# Arch_Page_Sys::stop() calls update_stop_info() on the block at the write
+# position, which asserts that the write position names the block in its
+# buffer.
+#
+# The load fills the 32 page tracking blocks, as in
+# innodb.page_tracking_full_ring, with the same debug keywords.
+
+--source include/big_test.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--source include/testdb_only.inc
+
+let MYSQLD_DATADIR = `SELECT @@datadir`;
+--let $CLONE_DATADIR = $MYSQL_TMP_DIR/data_new
+
+--replace_result $CLONE_PLUGIN CLONE_PLUGIN
+--eval INSTALL PLUGIN clone SONAME '$CLONE_PLUGIN'
+INSTALL COMPONENT 'file://component_mysqlbackup';
+
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+
+--source suite/innodb/include/page_tracking_fill_ring.inc
+
+# A durable client stays attached, so the clone is not the last client.
+--disable_result_log
+SELECT mysqlbackup_page_track_set(1);
+--enable_result_log
+
+--connect (con1, localhost, root)
+--connect (con_clone, localhost, root)
+
+# Redo archiving, which the clone starts before it stops page tracking,
+# waits for a checkpoint, and a checkpoint waits for the archiver. So the
+# clone pauses after it starts redo archiving, before the archiver is held.
+--echo # The clone pauses before it stops page tracking
+--connection con_clone
+SET DEBUG_SYNC = 'clone_before_stop_page_archiving SIGNAL clone_tracks WAIT_FOR clone_go';
+SET DEBUG_SYNC = 'clone_stop_page_archiving_without_releasing SIGNAL clone_stopped';
+--replace_result $CLONE_DATADIR CLONE_DATADIR
+--send_eval CLONE LOCAL DATA DIRECTORY = '$CLONE_DATADIR'
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR clone_tracks';
+SET GLOBAL innodb_limit_optimistic_insert_debug = 2;
+SET GLOBAL debug = '+d,page_archiver_pause,page_archiver_signal_writer_waits';
+
+--connection con1
+--send CALL fill_ring()
+
+--connection default
+--echo # A page writer finds no free block
+SET DEBUG_SYNC = 'now WAIT_FOR page_archiver_writer_waits';
+
+--echo # The clone stops page tracking while the writer waits
+SET DEBUG_SYNC = 'now SIGNAL clone_go';
+SET DEBUG_SYNC = 'now WAIT_FOR clone_stopped';
+
+--echo # The archiver writes the blocks
+SET GLOBAL debug = '-d,page_archiver_pause,page_archiver_signal_writer_waits';
+
+--connection con1
+--reap
+--disconnect con1
+
+--connection con_clone
+--reap
+--disconnect con_clone
+
+--connection default
+SET GLOBAL innodb_limit_optimistic_insert_debug = 0;
+
+--echo #
+--echo # Cleanup
+--echo #
+--disable_result_log
+SELECT mysqlbackup_page_track_set(0);
+--enable_result_log
+SET DEBUG_SYNC = 'RESET';
+DROP PROCEDURE fill_ring;
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+UNINSTALL PLUGIN clone;
+--force-rmdir $CLONE_DATADIR
+
+# The archiver thread still writes to #ib_archive while it finishes the
+# stop, so remove it with the server down.
+--source include/shutdown_mysqld.inc
+--force-rmdir $MYSQLD_DATADIR/#ib_archive
+--source include/start_mysqld.inc

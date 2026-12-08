@@ -276,6 +276,8 @@ int Clone_Snapshot::init_page_copy(Snapshot_State new_state, byte *page_buffer,
     /* purecov: end */
   }
 
+  DEBUG_SYNC_C("clone_before_stop_page_archiving");
+
   /* Stop modified page archiving. */
   err = m_page_ctx.stop(nullptr);
 

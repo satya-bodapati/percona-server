@@ -3239,6 +3239,9 @@ uint Arch_Page_Sys::purge(lsn_t *purge_lsn) {
 void Arch_Page_Sys::update_stop_info(Arch_Block *cur_blk) {
   ut_ad(mutex_own(&m_oper_mutex));
 
+  /* The block at the write position is the block in its buffer. */
+  ut_ad(cur_blk == nullptr || cur_blk->get_number() == m_write_pos.m_block_num);
+
   if (cur_blk != nullptr) {
     cur_blk->update_block_header(m_latest_stop_lsn, LSN_MAX);
   }
