@@ -1,0 +1,6 @@
+--initialize --innodb_page_size=4k
+--innodb-redo-log-capacity=1G
+--innodb-max-dirty-pages-pct=0
+--innodb-max-dirty-pages-pct-lwm=0
+--innodb-io-capacity=20000
+--innodb-io-capacity-max=40000

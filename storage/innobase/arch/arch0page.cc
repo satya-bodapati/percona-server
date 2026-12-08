@@ -2688,6 +2688,8 @@ int Arch_Page_Sys::stop(Arch_Group *group, lsn_t *stop_lsn,
 
   /* If no other active client, let the system get into idle state. */
   if (count == 0 && m_state != ARCH_STATE_ABORT) {
+    DEBUG_SYNC_C("page_archiver_last_client_stops");
+
     set_tracking_buf_pool(LSN_MAX);
 
     arch_oper_mutex_enter();
@@ -2695,6 +2697,8 @@ int Arch_Page_Sys::stop(Arch_Group *group, lsn_t *stop_lsn,
     m_state = ARCH_STATE_PREPARE_IDLE;
     *stop_pos = m_write_pos;
 
+    /* The block to close is the block at the write position. */
+    ut_ad(cur_blk->get_number() == m_write_pos.m_block_num);
     cur_blk->end_write();
     m_request_flush_pos = m_write_pos;
     m_write_pos.set_next();
