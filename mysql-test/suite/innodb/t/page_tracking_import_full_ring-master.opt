@@ -1,0 +1,2 @@
+--initialize --innodb_page_size=4k
+--innodb-file-per-table=ON

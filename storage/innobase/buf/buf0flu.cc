@@ -3738,6 +3738,9 @@ thread_exit:
 
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread() {
+  /* Needed to signal debug sync points from this thread. */
+  ut_d(THD *thd = create_internal_thd());
+
 #ifdef UNIV_LINUX
   /* linux might be able to set different setting for each thread
   worth to try to set high priority for page cleaner threads */
@@ -3758,6 +3761,8 @@ static void buf_flush_page_cleaner_thread() {
 
     pc_flush_slot();
   }
+
+  ut_d(destroy_internal_thd(thd));
 }
 
 void buf_flush_fsync() {
@@ -3872,6 +3877,9 @@ The buf_pool's run_lru event is set at startup; it is reset only inside
 buf_pool_invalidate_instance() so the manager pauses while the pool is
 torn down. */
 static void buf_lru_manager_thread(size_t buf_pool_instance) {
+  /* Needed to signal debug sync points from this thread. */
+  ut_d(THD *thd = create_internal_thd());
+
 #ifdef UNIV_LINUX
   /* linux might be able to set different setting for each thread
   worth to try to set high priority for page cleaner threads */
@@ -3932,6 +3940,8 @@ static void buf_lru_manager_thread(size_t buf_pool_instance) {
       srv_stats.buf_pool_flushed.add(result.n_flushed);
     }
   }
+
+  ut_d(destroy_internal_thd(thd));
 }
 
 #if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG

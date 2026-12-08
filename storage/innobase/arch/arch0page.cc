@@ -33,6 +33,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "arch0page.h"
 #include "arch0recv.h"
 #include "clone0clone.h"
+#include "current_thd.h"
+#include "debug_sync.h"
 #include "log0buf.h"
 #include "log0chkp.h"
 #include "srv0start.h"
@@ -1801,6 +1803,13 @@ void Arch_Page_Sys::track_page(buf_page_t *bpage, lsn_t track_lsn,
 
       ut_a(cur_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH);
 
+      DBUG_EXECUTE_IF("page_archiver_signal_writer_waits", {
+        if (opt_debug_sync_timeout > 0 && current_thd != nullptr) {
+          const char act[] = "now SIGNAL page_archiver_writer_waits";
+          assert(!debug_sync_set_action(current_thd, STRING_WITH_LEN(act)));
+        }
+      });
+
       auto cbk = std::bind(&Arch_Block::is_flushable, *cur_blk);
 
       /* Might release operation mutex temporarily. Need to
@@ -2816,6 +2825,19 @@ dberr_t Arch_Page_Sys::flush_active_block(Arch_Page_Pos cur_pos,
 
 dberr_t Arch_Page_Sys::flush_blocks(bool *wait) {
   arch_oper_mutex_enter();
+
+#ifdef UNIV_DEBUG
+  /* Write no block while the debug keyword page_archiver_pause is set. It is
+  checked in the same hold of the mutex in which the positions to write are
+  read below. */
+  while (DBUG_EVALUATE_IF("page_archiver_pause", true, false) &&
+         m_state == ARCH_STATE_ACTIVE &&
+         srv_shutdown_state.load() < SRV_SHUTDOWN_CLEANUP) {
+    arch_oper_mutex_exit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    arch_oper_mutex_enter();
+  }
+#endif /* UNIV_DEBUG */
 
   auto request_flush_pos = m_request_flush_pos;
   auto cur_pos = m_flush_pos;

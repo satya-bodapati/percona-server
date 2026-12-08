@@ -1,0 +1,70 @@
+# A page writer that finds no free page tracking block must wait for the
+# archiver to write one.
+#
+# The archiver keeps 32 blocks of 2044 page IDs in memory.
+# The debug keyword page_archiver_pause stops the archiver from writing
+# blocks, and page_archiver_signal_writer_waits makes a page writer that finds
+# no free block signal page_archiver_writer_waits.
+#
+# The load fills the 32 blocks. innodb_limit_optimistic_insert_debug = 2
+# splits a page at every second record, so 70000 rows take more than 65408
+# pages of 4 KiB, and with innodb_max_dirty_pages_pct = 0 the page cleaner
+# writes each of them.
+
+--source include/big_test.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+--source include/testdb_only.inc
+
+let MYSQLD_DATADIR = `SELECT @@datadir`;
+
+INSTALL COMPONENT 'file://component_mysqlbackup';
+
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+
+--source suite/innodb/include/page_tracking_fill_ring.inc
+
+--disable_result_log
+SELECT mysqlbackup_page_track_set(1);
+--enable_result_log
+
+--connect (con1, localhost, root)
+
+--connection default
+SET GLOBAL innodb_limit_optimistic_insert_debug = 2;
+SET GLOBAL debug = '+d,page_archiver_pause,page_archiver_signal_writer_waits';
+
+--connection con1
+--send CALL fill_ring()
+
+--connection default
+--echo # A page writer finds no free block
+SET DEBUG_SYNC = 'now WAIT_FOR page_archiver_writer_waits';
+
+--echo # The archiver writes the blocks
+SET GLOBAL debug = '-d,page_archiver_pause,page_archiver_signal_writer_waits';
+
+--connection con1
+--reap
+--disconnect con1
+
+--connection default
+SET GLOBAL innodb_limit_optimistic_insert_debug = 0;
+
+--echo #
+--echo # Cleanup
+--echo #
+--disable_result_log
+SELECT mysqlbackup_page_track_set(0);
+--enable_result_log
+SET DEBUG_SYNC = 'RESET';
+DROP PROCEDURE fill_ring;
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+
+# The archiver thread still writes to #ib_archive while it finishes the
+# stop, so remove it with the server down.
+--source include/shutdown_mysqld.inc
+--force-rmdir $MYSQLD_DATADIR/#ib_archive
+--source include/start_mysqld.inc
