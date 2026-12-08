@@ -1,0 +1,67 @@
+#
+# With log_slow_sp_statements=ON every statement of a stored procedure gets a
+# slow query log entry of its own.  Check that the entry describes that
+# statement only, and not everything the CALL has done so far.
+#
+# The procedure runs two statements that use one internal tmp table each, one
+# that sorts, and one that needs neither.  Each entry must count its own tmp
+# table and set its own query plan flags, so the last entry must report no tmp
+# table and no filesort.
+#
+# With log_slow_sp_statements=OFF only the CALL is logged, and its entry must
+# still cover the whole procedure.
+#
+--source include/not_hypergraph.inc
+--source include/no_sp_protocol.inc
+--source include/log_prepare.inc
+
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1, 4), (2, 3), (3, 2), (1, 1);
+
+delimiter |;
+CREATE PROCEDURE p1()
+BEGIN
+  SELECT a, COUNT(*) FROM t1 GROUP BY a ORDER BY NULL;
+  SELECT a FROM t1 UNION SELECT b FROM t1;
+  SELECT a FROM t1 ORDER BY b;
+  SELECT COUNT(*) FROM t1 WHERE a = 3;
+END|
+delimiter ;|
+
+SET SESSION min_examined_row_limit = 0;
+SET SESSION long_query_time = 0;
+SET SESSION log_slow_verbosity = 'microtime,query_plan';
+SET @saved_log_slow_sp_statements = @@GLOBAL.log_slow_sp_statements;
+
+--echo #
+--echo # log_slow_sp_statements=ON: one entry per statement
+--echo #
+SET GLOBAL log_slow_sp_statements = ON;
+--let log_file = percona.slow_extended.sp_counters_on
+--source include/log_start.inc
+--disable_result_log
+CALL p1();
+--enable_result_log
+--source include/log_stop.inc
+--let sp_counters_pattern = ^(SELECT .* FROM t1|CALL p1)
+--source include/percona_slow_log_sp_counters.inc
+
+--echo #
+--echo # log_slow_sp_statements=OFF: one entry for the whole CALL
+--echo #
+SET GLOBAL log_slow_sp_statements = OFF;
+--let log_file = percona.slow_extended.sp_counters_off
+--source include/log_start.inc
+--disable_result_log
+CALL p1();
+--enable_result_log
+--source include/log_stop.inc
+--source include/percona_slow_log_sp_counters.inc
+
+SET GLOBAL log_slow_sp_statements = @saved_log_slow_sp_statements;
+SET SESSION min_examined_row_limit = default;
+SET SESSION long_query_time = default;
+SET SESSION log_slow_verbosity = default;
+DROP PROCEDURE p1;
+DROP TABLE t1;
+--source include/log_cleanup.inc

@@ -2526,6 +2526,12 @@ void THD::clear_slow_extended() noexcept {
   DBUG_ENTER("THD::clear_slow_extended");
   m_sent_row_count = 0;
   m_examined_row_count = 0;
+  clear_slow_log_counters();
+  DBUG_VOID_RETURN;
+}
+
+void THD::clear_slow_log_counters() noexcept {
+  DBUG_ENTER("THD::clear_slow_log_counters");
   bytes_sent_old = status_var.bytes_sent;
   tmp_tables_used = 0;
   tmp_tables_disk_used = 0;
