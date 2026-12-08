@@ -1,0 +1,35 @@
+INSTALL COMPONENT 'file://component_mysqlbackup';
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB AUTOEXTEND_SIZE = 320M;
+INSERT INTO t1 VALUES (1), (2), (3);
+SELECT FILE_SIZE / @@innodb_page_size > 65408 AS more_pages_than_page_ids
+FROM INFORMATION_SCHEMA.INNODB_TABLESPACES WHERE NAME = 'test/t1';
+more_pages_than_page_ids
+1
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+SELECT mysqlbackup_page_track_set(1);
+SET SESSION debug = '+d,page_archiver_signal_writer_waits';
+SET GLOBAL debug = '+d,page_archiver_pause';
+ALTER TABLE t1 IMPORT TABLESPACE;
+# The import finds no free block
+SET DEBUG_SYNC = 'now WAIT_FOR page_archiver_writer_waits';
+# The archiver writes the blocks
+SET GLOBAL debug = '-d,page_archiver_pause';
+SET DEBUG_SYNC = 'RESET';
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT * FROM t1;
+a
+1
+2
+3
+# Page tracking has every page of the imported file
+SET GLOBAL mysqlbackup.backupid = "1";
+#
+# Cleanup
+#
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+# restart
