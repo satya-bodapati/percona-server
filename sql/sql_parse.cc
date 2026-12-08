@@ -1824,6 +1824,8 @@ bool dispatch_command(THD *thd, const COM_DATA *com_data,
   });
 #endif /* NDEBUG */
   bool error = false;
+  /* Command type of the prepared statement that COM_STMT_EXECUTE runs. */
+  int stmt_sql_command = -1;
   Global_THD_manager *thd_manager = Global_THD_manager::get_instance();
   DBUG_TRACE;
   DBUG_PRINT("info", ("command: %d", command));
@@ -2114,6 +2116,7 @@ bool dispatch_command(THD *thd, const COM_DATA *com_data,
 
         mysqld_stmt_execute(thd, stmt, com_data->com_stmt_execute.has_new_types,
                             com_data->com_stmt_execute.open_cursor, parameters);
+        stmt_sql_command = stmt->m_lex->sql_command;
         thd->bind_parameter_values = nullptr;
         thd->bind_parameter_values_count = 0;
       }
@@ -2583,7 +2586,7 @@ done:
   mysql_event_tracking_command_notify(
       thd, AUDIT_EVENT(EVENT_TRACKING_COMMAND_END), command, cn.c_str());
 
-  log_slow_statement(thd);
+  log_slow_statement(thd, stmt_sql_command);
 
   THD_STAGE_INFO(thd, stage_cleaning_up);
   if (thd->lex->sql_command == SQLCOM_CREATE_TABLE) {

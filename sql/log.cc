@@ -2103,6 +2103,9 @@ bool log_slow_applicable(THD *thd, int sp_sql_command) {
       if ((stmt = thd->stmt_map.find_by_name(*name)) != NULL && stmt->m_lex &&
           stmt->m_lex->sql_command == SQLCOM_CALL)
         return false;
+    } else if (sp_sql_command == SQLCOM_CALL) {
+      /* A CALL run by COM_STMT_EXECUTE, thd->lex is not its LEX anymore. */
+      return false;
     }
   }
 
@@ -2162,8 +2165,8 @@ void log_slow_do(THD *thd) {
 
   @param thd                 thread handle
 */
-void log_slow_statement(THD *thd) {
-  if (log_slow_applicable(thd)) log_slow_do(thd);
+void log_slow_statement(THD *thd, int sp_sql_command) {
+  if (log_slow_applicable(thd, sp_sql_command)) log_slow_do(thd);
 }
 
 void Log_throttle::new_window(ulonglong now) {
