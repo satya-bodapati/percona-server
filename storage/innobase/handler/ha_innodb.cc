@@ -18480,6 +18480,11 @@ ulonglong ha_innobase::tmp_table_bytes_used() {
   const page_size_t &page_size = dict_table_page_size(ib_table);
   ulint pages = 0;
 
+  /* The mini-transaction of a cached insert or select position of this
+  table can still be open.  It holds buffer-fixed pages and no latches, so
+  the mini-transactions started below cannot deadlock with it. */
+  ut_d(mtr_t::check_my_thread_mtrs_are_not_latching());
+
   for (dict_index_t *index = ib_table->first_index(); index != nullptr;
        index = index->next()) {
     if ((index->type & DICT_FTS) || dict_index_is_spatial(index) ||
