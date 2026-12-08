@@ -1,0 +1,34 @@
+INSTALL PLUGIN clone SONAME 'CLONE_PLUGIN';
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+CREATE PROCEDURE fill_ring()
+BEGIN
+SET SESSION cte_max_recursion_depth = 70000;
+INSERT INTO t1
+WITH RECURSIVE seq (n) AS
+(SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 70000)
+SELECT n, n FROM seq;
+END|
+# The clone pauses before it stops page tracking
+SET DEBUG_SYNC = 'clone_before_stop_page_archiving SIGNAL clone_tracks WAIT_FOR clone_go';
+SET DEBUG_SYNC = 'page_archiver_last_client_stops SIGNAL clone_stops';
+CLONE LOCAL DATA DIRECTORY = 'CLONE_DATADIR';
+SET DEBUG_SYNC = 'now WAIT_FOR clone_tracks';
+SET GLOBAL innodb_limit_optimistic_insert_debug = 2;
+SET GLOBAL debug = '+d,page_archiver_pause,page_archiver_signal_writer_waits';
+CALL fill_ring();
+# A page writer finds no free block
+SET DEBUG_SYNC = 'now WAIT_FOR page_archiver_writer_waits';
+# The clone stops page tracking while the writer waits
+SET DEBUG_SYNC = 'now SIGNAL clone_go';
+SET DEBUG_SYNC = 'now WAIT_FOR clone_stops';
+# The archiver writes the blocks, and the clone closes the last block
+SET GLOBAL debug = '-d,page_archiver_pause,page_archiver_signal_writer_waits';
+SET GLOBAL innodb_limit_optimistic_insert_debug = 0;
+SET DEBUG_SYNC = 'RESET';
+#
+# Cleanup
+#
+DROP PROCEDURE fill_ring;
+DROP TABLE t1;
+UNINSTALL PLUGIN clone;
+# restart

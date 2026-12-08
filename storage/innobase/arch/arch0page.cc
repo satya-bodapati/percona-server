@@ -1737,7 +1737,11 @@ void Arch_Page_Sys::track_page(buf_page_t *bpage, lsn_t track_lsn,
   arch_oper_mutex_enter();
 
   while (true) {
-    if (m_state != ARCH_STATE_ACTIVE) {
+    /* The last client sets the end LSN of the group when it detaches. Page
+    IDs added after that are past its stop LSN, and adding them could move
+    the write position away from the block that stop() closes. */
+    if (m_state != ARCH_STATE_ACTIVE ||
+        m_current_group->get_end_lsn() != LSN_MAX) {
       break;
     }
 
